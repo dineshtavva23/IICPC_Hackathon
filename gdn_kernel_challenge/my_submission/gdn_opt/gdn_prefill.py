@@ -1,6 +1,6 @@
 """Gated DeltaNet prefill: the chunkwise (WY / UT-transform) algorithm in two Triton kernels.
 
-The sequence is cut into chunks of BT = 64 tokens (the tail is zero-padded: k = v = q = 0, g = 0, beta = 0, which
+The sequence is cut into chunks of BT = 32 tokens (the tail is zero-padded: k = v = q = 0, g = 0, beta = 0, which
 contributes nothing, exactly like the reference).
 
 Kernel 1, _chunk_prep (parallel over every chunk of every head): from qkv/a/b it computes the l2-normalized q, k,
@@ -8,9 +8,9 @@ g, beta, and the in-chunk cumulative log-decay gc, then
     decay[i,j] = exp(gc_i - gc_j) for j <= i
     A          = beta_i (k_i . k_j) decay[i,j]          strictly lower triangular
     attn       = (q_i . k_j) decay[i,j]                 lower triangular incl. diagonal
-    (I + A)^-1 = (I - A)(I + A^2)(I + A^4)(I + A^8)(I + A^16)(I + A^32)
-               (exact, since A is strictly lower triangular and so A^64 = 0: 10 small matmuls instead of a
-                64-step sequential triangular solve)
+    (I + A)^-1 = (I - A)(I + A^2)(I + A^4)(I + A^8)(I + A^16)
+               (exact, since A is strictly lower triangular and so A^32 = 0: 8 small matmuls instead of a
+                32-step sequential triangular solve)
     u = (I + A)^-1 (beta v),   w = (I + A)^-1 (beta k e^gc),   qd = q e^gc,   kd = k e^(gc_last - gc)
 and writes them to fp32 scratch.
 
@@ -23,13 +23,14 @@ import torch
 import triton
 import triton.language as tl
 
-BT = 64
+BT = 32                     # chunk length; the algorithm is exact for any chunk length
+NPOW = BT.bit_length() - 2  # inverse factors (I + A^2) ... (I + A^(BT/2)), since A^BT = 0
 
 
 @triton.jit
 def _chunk_prep_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr,
                        u_ptr, w_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr,
-                       T, NT, scale, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr):
+                       T, NT, scale, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, NPOW: tl.constexpr):
     i = tl.program_id(0)
     bh = tl.program_id(1).to(tl.int64)
     bi = bh // H
@@ -77,7 +78,7 @@ def _chunk_prep_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr,
     eye = (r[:, None] == r[None, :]).to(tl.float32)
     inv = eye - A
     P = A
-    for _ in tl.static_range(5):                       # multiply in (I + A^2), (I + A^4), ..., (I + A^32)
+    for _ in tl.static_range(NPOW):                    # multiply in (I + A^2), (I + A^4), ..., (I + A^(BT/2))
         P = tl.dot(P, P, input_precision="ieee")
         inv = inv + tl.dot(inv, P, input_precision="ieee")
 
@@ -152,7 +153,7 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
     attn = torch.empty(B * H, NT, BT, BT, **f32)
     cd = torch.empty(B * H, NT, **f32)
     _chunk_prep_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, u, w, qd, kd, attn, cd, T, NT, D ** -0.5,
-                                     H=H, D=D, BT=BT, num_warps=8, num_stages=1)
+                                     H=H, D=D, BT=BT, NPOW=NPOW, num_warps=4, num_stages=1)
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
     state = torch.empty(B, H, D, D, **f32)
     BV = 32
