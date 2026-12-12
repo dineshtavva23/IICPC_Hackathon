@@ -24,8 +24,9 @@ dev = "cuda"
 
 
 def torch_intermediates(qkv, a, b, A_log, dt_bias):
-    B, T, _ = qkv.shape
-    q, k, v, g, beta = reference.prepare(qkv.double(), a.double(), b.double(), A_log.double(), dt_bias.double())
+    B, T, _ = qkv.shape                                          # computed on the CPU in float64
+    q, k, v, g, beta = reference.prepare(qkv.cpu(), a.cpu(), b.cpu(), A_log.cpu(), dt_bias.cpu())
+    q, k, v, g, beta = (x.double() for x in (q, k, v, g, beta))
     q, k, v = (x.transpose(1, 2) for x in (q, k, v))            # [B,H,T,D]
     g, beta = g.transpose(1, 2), beta.transpose(1, 2)            # [B,H,T]
     NT = triton.cdiv(T, BT)
@@ -35,17 +36,18 @@ def torch_intermediates(qkv, a, b, A_log, dt_bias):
     q, k, v = (x.reshape(B * H, NT, BT, D) for x in (q, k, v))
     g, beta = g.reshape(B * H, NT, BT), beta.reshape(B * H, NT, BT)
     gc = g.cumsum(-1)
-    lower = torch.ones(BT, BT, dtype=torch.bool, device=dev).tril()
+    lower = torch.ones(BT, BT, dtype=torch.bool).tril()
     decay = (gc[..., :, None] - gc[..., None, :]).masked_fill(~lower, float("-inf")).exp()
     A = ((k * beta[..., None]) @ k.transpose(-1, -2) * decay).tril(-1)
-    inv = torch.linalg.inv(torch.eye(BT, dtype=A.dtype, device=dev) + A)
+    inv = torch.linalg.inv(torch.eye(BT, dtype=A.dtype) + A)
     u = inv @ (v * beta[..., None])
     w = inv @ (k * (beta * gc.exp())[..., None])
     qd = q * gc.exp()[..., None]
     kd = k * (gc[..., -1:] - gc).exp()[..., None]
     attn = (q @ k.transpose(-1, -2)) * decay
     cd = gc[..., -1].exp()
-    return dict(u=u, w=w, qd=qd, kd=kd, attn=attn, cd=cd), NT
+    out = dict(u=u, w=w, qd=qd, kd=kd, attn=attn, cd=cd)
+    return {n: t.to(dev) for n, t in out.items()}, NT
 
 
 def err(x, ref):
