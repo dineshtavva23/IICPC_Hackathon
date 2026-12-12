@@ -41,7 +41,7 @@ def report(name, fn):
 for nw in (4, 8):
     for ns in (1, 2):
         report(f"prep num_warps={nw} num_stages={ns}", lambda: gp._chunk_prep_kernel.warmup(
-            qkv, a, b, A_log, dt_bias, u, w, qd, kd, attn, cd, T, NT, D ** -0.5, H=H, D=D, BT=BT, NPOW=gp.NPOW,
+            qkv, a, b, A_log, dt_bias, u, w, qd, kd, attn, cd, T, NT, D ** -0.5, H=H, D=D, BT=BT,
             num_warps=nw, num_stages=ns, grid=(NT, B * H)))
 for bv in (16, 32):
     for nw in (4, 8):
