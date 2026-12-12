@@ -36,8 +36,8 @@ def _conv_prefill_kernel(x_ptr, w_ptr, y_ptr, state_ptr, T, C,
     if pid_t == tl.num_programs(1) - 1:
         sb = state_ptr + b * C * K
         for j in tl.static_range(K):
-            ts = T - K + j
-            v = tl.load(xb + ts * C + c, mask=cmask & (ts >= 0), other=0.0)
+            src = T - K + j
+            v = tl.load(xb + src * C + c, mask=cmask & (src >= 0), other=0.0)
             tl.store(sb + c * K + j, v, mask=cmask)
 
 

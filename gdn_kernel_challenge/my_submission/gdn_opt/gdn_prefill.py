@@ -40,12 +40,23 @@ def _chunk_prep_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr,
     tm = t < T
     C: tl.constexpr = 3 * H * D
 
+    # q and k are handled as two 64-wide halves of the head dimension: a 64x128 @ 128x64 fp32 tl.dot needs more
+    # shared memory than a T4 has (64 KB), two 64x64 @ 64x64 halves fit.
+    DH: tl.constexpr = D // 2
+    dh = tl.arange(0, DH)
     row = qkv_ptr + (bi * T + t)[:, None] * C
-    q = tl.load(row + h * D + d[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
-    k = tl.load(row + H * D + h * D + d[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
-    v = tl.load(row + 2 * H * D + h * D + d[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
-    q = q * (tl.rsqrt(tl.sum(q * q, axis=1) + 1e-6) * scale)[:, None]
-    k = k * tl.rsqrt(tl.sum(k * k, axis=1) + 1e-6)[:, None]
+    m2 = tm[:, None]
+    q0 = tl.load(row + h * D + dh[None, :], mask=m2, other=0.0).to(tl.float32)
+    q1 = tl.load(row + h * D + DH + dh[None, :], mask=m2, other=0.0).to(tl.float32)
+    k0 = tl.load(row + H * D + h * D + dh[None, :], mask=m2, other=0.0).to(tl.float32)
+    k1 = tl.load(row + H * D + h * D + DH + dh[None, :], mask=m2, other=0.0).to(tl.float32)
+    v = tl.load(row + 2 * H * D + h * D + d[None, :], mask=m2, other=0.0).to(tl.float32)
+    rq = tl.rsqrt(tl.sum(q0 * q0, axis=1) + tl.sum(q1 * q1, axis=1) + 1e-6) * scale
+    rk = tl.rsqrt(tl.sum(k0 * k0, axis=1) + tl.sum(k1 * k1, axis=1) + 1e-6)
+    q0 = q0 * rq[:, None]
+    q1 = q1 * rq[:, None]
+    k0 = k0 * rk[:, None]
+    k1 = k1 * rk[:, None]
 
     ab = (bi * T + t) * H + h
     x = tl.load(a_ptr + ab, mask=tm, other=0.0).to(tl.float32) + tl.load(dt_bias_ptr + h)
@@ -58,8 +69,10 @@ def _chunk_prep_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr,
     lower = r[:, None] >= r[None, :]
     strict = r[:, None] > r[None, :]
     decay = tl.exp(tl.where(lower, gc[:, None] - gc[None, :], float("-inf")))
-    A = tl.where(strict, tl.dot(k, tl.trans(k), input_precision="ieee") * beta[:, None] * decay, 0.0)
-    attn = tl.dot(q, tl.trans(k), input_precision="ieee") * decay
+    kk = tl.dot(k0, tl.trans(k0), input_precision="ieee") + tl.dot(k1, tl.trans(k1), input_precision="ieee")
+    qk = tl.dot(q0, tl.trans(k0), input_precision="ieee") + tl.dot(q1, tl.trans(k1), input_precision="ieee")
+    A = tl.where(strict, kk * beta[:, None] * decay, 0.0)
+    attn = qk * decay
 
     eye = (r[:, None] == r[None, :]).to(tl.float32)
     inv = eye - A
@@ -70,13 +83,19 @@ def _chunk_prep_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr,
 
     eg = tl.exp(gc)
     u = tl.dot(inv, v * beta[:, None], input_precision="ieee")
-    w = tl.dot(inv, k * (beta * eg)[:, None], input_precision="ieee")
+    wk = (beta * eg)[:, None]
+    w0 = tl.dot(inv, k0 * wk, input_precision="ieee")
+    w1 = tl.dot(inv, k1 * wk, input_precision="ieee")
+    ekd = tl.exp(gc_last - gc)[:, None]
 
-    off = (bh * NT * BT + i * BT + r)[:, None] * D + d[None, :]
-    tl.store(u_ptr + off, u)
-    tl.store(w_ptr + off, w)
-    tl.store(qd_ptr + off, q * eg[:, None])
-    tl.store(kd_ptr + off, k * tl.exp(gc_last - gc)[:, None])
+    rowoff = (bh * NT * BT + i * BT + r)[:, None] * D
+    tl.store(u_ptr + rowoff + d[None, :], u)
+    tl.store(w_ptr + rowoff + dh[None, :], w0)
+    tl.store(w_ptr + rowoff + DH + dh[None, :], w1)
+    tl.store(qd_ptr + rowoff + dh[None, :], q0 * eg[:, None])
+    tl.store(qd_ptr + rowoff + DH + dh[None, :], q1 * eg[:, None])
+    tl.store(kd_ptr + rowoff + dh[None, :], k0 * ekd)
+    tl.store(kd_ptr + rowoff + DH + dh[None, :], k1 * ekd)
     tl.store(attn_ptr + (bh * NT + i) * BT * BT + r[:, None] * BT + r[None, :], attn)
     tl.store(cd_ptr + bh * NT + i, tl.exp(gc_last))
 
@@ -121,10 +140,10 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
     attn = torch.empty(B * H, NT, BT, BT, **f32)
     cd = torch.empty(B * H, NT, **f32)
     _chunk_prep_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, u, w, qd, kd, attn, cd, T, NT, D ** -0.5,
-                                     H=H, D=D, BT=BT, num_warps=8)
+                                     H=H, D=D, BT=BT, num_warps=8, num_stages=1)
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
     state = torch.empty(B, H, D, D, **f32)
     BV = 32
     _chunk_scan_kernel[(D // BV, B * H)](u, w, qd, kd, attn, cd, o, state, T, NT,
-                                         H=H, D=D, BT=BT, BV=BV, num_warps=4)
+                                         H=H, D=D, BT=BT, BV=BV, num_warps=4, num_stages=1)
     return o, state
