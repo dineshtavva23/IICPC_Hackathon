@@ -76,7 +76,7 @@ def _chunk_prep_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr,
 
     eye = (r[:, None] == r[None, :]).to(tl.float32)
     inv = eye                                          # row i of (I + A)^-1 = e_i - A[i, :] (I + A)^-1
-    for i in range(1, BT):                             # rows < i are final; A[i, j >= i] = 0
+    for i in tl.static_range(1, BT):                   # rows < i are final; A[i, j >= i] = 0 (unrolled)
         a_i = tl.sum(tl.where(r[:, None] == i, A, 0.0), axis=0)
         inv = inv - tl.where(r[:, None] == i, tl.sum(a_i[:, None] * inv, axis=0)[None, :], 0.0)
 
