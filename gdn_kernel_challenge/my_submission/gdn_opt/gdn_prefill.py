@@ -35,13 +35,12 @@ def _chunk_prep_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr,
     bi = bh // H
     h = bh % H
     r = tl.arange(0, BT)
-    d = tl.arange(0, D)
     t = i * BT + r
     tm = t < T
     C: tl.constexpr = 3 * H * D
 
-    # q and k are handled as two 64-wide halves of the head dimension: a 64x128 @ 128x64 fp32 tl.dot needs more
-    # shared memory than a T4 has (64 KB), two 64x64 @ 64x64 halves fit.
+    # The head dimension is handled as two 64-wide halves everywhere: fp32 tl.dot operands of 64x128 overflow the
+    # 64 KB of shared memory a T4 has, 64x64 halves fit comfortably.
     DH: tl.constexpr = D // 2
     dh = tl.arange(0, DH)
     row = qkv_ptr + (bi * T + t)[:, None] * C
@@ -50,7 +49,8 @@ def _chunk_prep_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr,
     q1 = tl.load(row + h * D + DH + dh[None, :], mask=m2, other=0.0).to(tl.float32)
     k0 = tl.load(row + H * D + h * D + dh[None, :], mask=m2, other=0.0).to(tl.float32)
     k1 = tl.load(row + H * D + h * D + DH + dh[None, :], mask=m2, other=0.0).to(tl.float32)
-    v = tl.load(row + 2 * H * D + h * D + d[None, :], mask=m2, other=0.0).to(tl.float32)
+    v0 = tl.load(row + 2 * H * D + h * D + dh[None, :], mask=m2, other=0.0).to(tl.float32)
+    v1 = tl.load(row + 2 * H * D + h * D + DH + dh[None, :], mask=m2, other=0.0).to(tl.float32)
     rq = tl.rsqrt(tl.sum(q0 * q0, axis=1) + tl.sum(q1 * q1, axis=1) + 1e-6) * scale
     rk = tl.rsqrt(tl.sum(k0 * k0, axis=1) + tl.sum(k1 * k1, axis=1) + 1e-6)
     q0 = q0 * rq[:, None]
@@ -82,14 +82,16 @@ def _chunk_prep_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr,
         inv = inv + tl.dot(inv, P, input_precision="ieee")
 
     eg = tl.exp(gc)
-    u = tl.dot(inv, v * beta[:, None], input_precision="ieee")
+    u0 = tl.dot(inv, v0 * beta[:, None], input_precision="ieee")
+    u1 = tl.dot(inv, v1 * beta[:, None], input_precision="ieee")
     wk = (beta * eg)[:, None]
     w0 = tl.dot(inv, k0 * wk, input_precision="ieee")
     w1 = tl.dot(inv, k1 * wk, input_precision="ieee")
     ekd = tl.exp(gc_last - gc)[:, None]
 
     rowoff = (bh * NT * BT + i * BT + r)[:, None] * D
-    tl.store(u_ptr + rowoff + d[None, :], u)
+    tl.store(u_ptr + rowoff + dh[None, :], u0)
+    tl.store(u_ptr + rowoff + DH + dh[None, :], u1)
     tl.store(w_ptr + rowoff + dh[None, :], w0)
     tl.store(w_ptr + rowoff + DH + dh[None, :], w1)
     tl.store(qd_ptr + rowoff + dh[None, :], q0 * eg[:, None])
@@ -107,24 +109,34 @@ def _chunk_scan_kernel(u_ptr, w_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr, o_ptr, S_
     bh = tl.program_id(1).to(tl.int64)
     bi = bh // H
     h = bh % H
+    DH: tl.constexpr = D // 2
     r = tl.arange(0, BT)
-    dk = tl.arange(0, D)
+    dh = tl.arange(0, DH)
     dv = pid_v * BV + tl.arange(0, BV)
-    S = tl.zeros([D, BV], dtype=tl.float32)
+    S0 = tl.zeros([DH, BV], dtype=tl.float32)          # state rows (key dims) 0..63
+    S1 = tl.zeros([DH, BV], dtype=tl.float32)          # state rows 64..127
     for i in range(NT):
         rows = (bh * NT * BT + i * BT + r)[:, None] * D
-        w = tl.load(w_ptr + rows + dk[None, :])
+        w0 = tl.load(w_ptr + rows + dh[None, :])
+        w1 = tl.load(w_ptr + rows + DH + dh[None, :])
         u = tl.load(u_ptr + rows + dv[None, :])
-        vn = u - tl.dot(w, S, input_precision="ieee")
-        qd = tl.load(qd_ptr + rows + dk[None, :])
+        vn = u - tl.dot(w0, S0, input_precision="ieee") - tl.dot(w1, S1, input_precision="ieee")
+        qd0 = tl.load(qd_ptr + rows + dh[None, :])
+        qd1 = tl.load(qd_ptr + rows + DH + dh[None, :])
         at = tl.load(attn_ptr + (bh * NT + i) * BT * BT + r[:, None] * BT + r[None, :])
-        o = tl.dot(qd, S, input_precision="ieee") + tl.dot(at, vn, input_precision="ieee")
-        kd = tl.load(kd_ptr + rows + dk[None, :])
-        S = S * tl.load(cd_ptr + bh * NT + i) + tl.dot(tl.trans(kd), vn, input_precision="ieee")
+        o = (tl.dot(qd0, S0, input_precision="ieee") + tl.dot(qd1, S1, input_precision="ieee")
+             + tl.dot(at, vn, input_precision="ieee"))
+        kd0 = tl.load(kd_ptr + rows + dh[None, :])
+        kd1 = tl.load(kd_ptr + rows + DH + dh[None, :])
+        cd = tl.load(cd_ptr + bh * NT + i)
+        S0 = S0 * cd + tl.dot(tl.trans(kd0), vn, input_precision="ieee")
+        S1 = S1 * cd + tl.dot(tl.trans(kd1), vn, input_precision="ieee")
         t = i * BT + r
         tl.store(o_ptr + ((bi * T + t) * H + h)[:, None] * D + dv[None, :], o.to(o_ptr.dtype.element_ty),
                  mask=(t < T)[:, None])
-    tl.store(S_ptr + bh * D * D + dk[:, None] * D + dv[None, :], S)
+    sb = S_ptr + bh * D * D
+    tl.store(sb + dh[:, None] * D + dv[None, :], S0)
+    tl.store(sb + (DH + dh)[:, None] * D + dv[None, :], S1)
 
 
 def gdn_prefill(qkv, a, b, A_log, dt_bias):
