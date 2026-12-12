@@ -1,0 +1,130 @@
+"""Gated DeltaNet prefill: the chunkwise (WY / UT-transform) algorithm in two Triton kernels.
+
+The sequence is cut into chunks of BT = 64 tokens (the tail is zero-padded: k = v = q = 0, g = 0, beta = 0, which
+contributes nothing, exactly like the reference).
+
+Kernel 1, _chunk_prep (parallel over every chunk of every head): from qkv/a/b it computes the l2-normalized q, k,
+g, beta, and the in-chunk cumulative log-decay gc, then
+    decay[i,j] = exp(gc_i - gc_j) for j <= i
+    A          = beta_i (k_i . k_j) decay[i,j]          strictly lower triangular
+    attn       = (q_i . k_j) decay[i,j]                 lower triangular incl. diagonal
+    (I + A)^-1 = (I - A)(I + A^2)(I + A^4)(I + A^8)(I + A^16)(I + A^32)
+               (exact, since A is strictly lower triangular and so A^64 = 0: 10 small matmuls instead of a
+                64-step sequential triangular solve)
+    u = (I + A)^-1 (beta v),   w = (I + A)^-1 (beta k e^gc),   qd = q e^gc,   kd = k e^(gc_last - gc)
+and writes them to fp32 scratch.
+
+Kernel 2, _chunk_scan (parallel over heads and BV-wide slices of the value dimension, sequential over chunks): keeps
+its [128, BV] slice of the state S in registers for the whole sequence and per chunk does
+    vn = u - w S,   o = qd S + attn vn,   S = e^(gc_last) S + kd^T vn
+writing o in bf16 and the final S in fp32. All matmuls run in fp32 (IEEE) for accuracy.
+"""
+import torch
+import triton
+import triton.language as tl
+
+BT = 64
+
+
+@triton.jit
+def _chunk_prep_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr,
+                       u_ptr, w_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr,
+                       T, NT, scale, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr):
+    i = tl.program_id(0)
+    bh = tl.program_id(1).to(tl.int64)
+    bi = bh // H
+    h = bh % H
+    r = tl.arange(0, BT)
+    d = tl.arange(0, D)
+    t = i * BT + r
+    tm = t < T
+    C: tl.constexpr = 3 * H * D
+
+    row = qkv_ptr + (bi * T + t)[:, None] * C
+    q = tl.load(row + h * D + d[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
+    k = tl.load(row + H * D + h * D + d[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
+    v = tl.load(row + 2 * H * D + h * D + d[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
+    q = q * (tl.rsqrt(tl.sum(q * q, axis=1) + 1e-6) * scale)[:, None]
+    k = k * tl.rsqrt(tl.sum(k * k, axis=1) + 1e-6)[:, None]
+
+    ab = (bi * T + t) * H + h
+    x = tl.load(a_ptr + ab, mask=tm, other=0.0).to(tl.float32) + tl.load(dt_bias_ptr + h)
+    softplus = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))
+    g = tl.where(tm, -tl.exp(tl.load(A_log_ptr + h)) * softplus, 0.0)
+    beta = tl.where(tm, 1.0 / (1.0 + tl.exp(-tl.load(b_ptr + ab, mask=tm, other=0.0).to(tl.float32))), 0.0)
+    gc = tl.cumsum(g, axis=0)
+    gc_last = tl.sum(tl.where(r == BT - 1, gc, 0.0), axis=0)
+
+    lower = r[:, None] >= r[None, :]
+    strict = r[:, None] > r[None, :]
+    decay = tl.exp(tl.where(lower, gc[:, None] - gc[None, :], float("-inf")))
+    A = tl.where(strict, tl.dot(k, tl.trans(k), input_precision="ieee") * beta[:, None] * decay, 0.0)
+    attn = tl.dot(q, tl.trans(k), input_precision="ieee") * decay
+
+    eye = (r[:, None] == r[None, :]).to(tl.float32)
+    inv = eye - A
+    P = A
+    for _ in tl.static_range(5):                       # multiply in (I + A^2), (I + A^4), ..., (I + A^32)
+        P = tl.dot(P, P, input_precision="ieee")
+        inv = inv + tl.dot(inv, P, input_precision="ieee")
+
+    eg = tl.exp(gc)
+    u = tl.dot(inv, v * beta[:, None], input_precision="ieee")
+    w = tl.dot(inv, k * (beta * eg)[:, None], input_precision="ieee")
+
+    off = (bh * NT * BT + i * BT + r)[:, None] * D + d[None, :]
+    tl.store(u_ptr + off, u)
+    tl.store(w_ptr + off, w)
+    tl.store(qd_ptr + off, q * eg[:, None])
+    tl.store(kd_ptr + off, k * tl.exp(gc_last - gc)[:, None])
+    tl.store(attn_ptr + (bh * NT + i) * BT * BT + r[:, None] * BT + r[None, :], attn)
+    tl.store(cd_ptr + bh * NT + i, tl.exp(gc_last))
+
+
+@triton.jit
+def _chunk_scan_kernel(u_ptr, w_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr, o_ptr, S_ptr, T, NT,
+                       H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr):
+    pid_v = tl.program_id(0)
+    bh = tl.program_id(1).to(tl.int64)
+    bi = bh // H
+    h = bh % H
+    r = tl.arange(0, BT)
+    dk = tl.arange(0, D)
+    dv = pid_v * BV + tl.arange(0, BV)
+    S = tl.zeros([D, BV], dtype=tl.float32)
+    for i in range(NT):
+        rows = (bh * NT * BT + i * BT + r)[:, None] * D
+        w = tl.load(w_ptr + rows + dk[None, :])
+        u = tl.load(u_ptr + rows + dv[None, :])
+        vn = u - tl.dot(w, S, input_precision="ieee")
+        qd = tl.load(qd_ptr + rows + dk[None, :])
+        at = tl.load(attn_ptr + (bh * NT + i) * BT * BT + r[:, None] * BT + r[None, :])
+        o = tl.dot(qd, S, input_precision="ieee") + tl.dot(at, vn, input_precision="ieee")
+        kd = tl.load(kd_ptr + rows + dk[None, :])
+        S = S * tl.load(cd_ptr + bh * NT + i) + tl.dot(tl.trans(kd), vn, input_precision="ieee")
+        t = i * BT + r
+        tl.store(o_ptr + ((bi * T + t) * H + h)[:, None] * D + dv[None, :], o.to(o_ptr.dtype.element_ty),
+                 mask=(t < T)[:, None])
+    tl.store(S_ptr + bh * D * D + dk[:, None] * D + dv[None, :], S)
+
+
+def gdn_prefill(qkv, a, b, A_log, dt_bias):
+    B, T, C = qkv.shape
+    H = A_log.numel()
+    D = C // (3 * H)
+    NT = triton.cdiv(T, BT)
+    f32 = dict(dtype=torch.float32, device=qkv.device)
+    u = torch.empty(B * H, NT * BT, D, **f32)
+    w = torch.empty_like(u)
+    qd = torch.empty_like(u)
+    kd = torch.empty_like(u)
+    attn = torch.empty(B * H, NT, BT, BT, **f32)
+    cd = torch.empty(B * H, NT, **f32)
+    _chunk_prep_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, u, w, qd, kd, attn, cd, T, NT, D ** -0.5,
+                                     H=H, D=D, BT=BT, num_warps=8)
+    o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
+    state = torch.empty(B, H, D, D, **f32)
+    BV = 32
+    _chunk_scan_kernel[(D // BV, B * H)](u, w, qd, kd, attn, cd, o, state, T, NT,
+                                         H=H, D=D, BT=BT, BV=BV, num_warps=4)
+    return o, state
