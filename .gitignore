@@ -1,0 +1,22 @@
+# Handout archive (already extracted)
+*.zip
+
+# Build / cache outputs
+.build/
+__pycache__/
+*.pyc
+*.so
+
+# Evaluation outputs
+score*.json
+
+# Model weights / large binaries
+*.safetensors
+*.bin
+*.pt
+hf_cache/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
