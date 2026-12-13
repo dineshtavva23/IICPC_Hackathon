@@ -2,7 +2,7 @@
 
     python tools/ab_prefill.py OLD_REV [NEW_REV] [NAME=VALUE ...]
 NEW_REV defaults to the working tree ("-" also means the working tree); NAME=VALUE overrides an int module constant
-of the new version (e.g. H_STAGES=1) to isolate one change.
+of the new version (e.g. BVO=64) to isolate one change.
 
 Colab T4 timings drift by tens of percent between runs (clock ramp-up, shared hosts), so comparing numbers from
 separate runs is unreliable. This warms the GPU up, then alternates the two versions for several rounds and reports
