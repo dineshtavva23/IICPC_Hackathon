@@ -91,3 +91,31 @@ ms); its ratio moved only because the baseline measured 41.4 ms here vs 51.8 ms 
 
 Kernels: conv1d_prefill 27.52x, conv1d_decode 5.37x, gdn_prefill 3.52x (4.34x / 2.60x / 3.85x), gdn_decode 5.11x,
 gated_rmsnorm 8.66x; all correct.
+
+## 16x16-block inverse in gdn_prefill kernel A (T4, 2026-12-13, commit 70ae1d8)
+
+In-process A/B against 869cc90 (`tools/ab_prefill.py`, medians of 7 alternating rounds, bit-identical outputs):
+
+| shape | old | new | new/old |
+|---|---|---|---|
+| 1x4096 | 6.28 ms | 5.88 ms | 0.937 |
+| 4x2048 | 11.92 ms | 11.20 ms | 0.939 |
+| 8x512 | 5.97 ms | 5.56 ms | 0.931 |
+| 1x16384 | 24.98 ms | 23.52 ms | 0.941 |
+
+Tried and dropped (measured, no gain or worse): Gram matrices per 16x16 block (reloads q/k, ~15% slower), fp16
+tensor-core Gram matrices (no gain), state pass with num_stages=2 (no gain), a Triton flash-attention kernel for
+head_dim 256 (does not fit T4 shared memory / registers: 16-80x slower than SDPA).
+
+Full `evaluate.py my_submission --quick`: e2e PASS (top-1 1.0000, KL 4.84e-4); geomean 6.44x.
+
+| scenario | baseline | ours | speedup |
+|---|---|---|---|
+| prefill_b1_t4096 | 2436.03 ms | 378.72 ms | 6.45x |
+| prefill_b8_t512 | 2177.69 ms | 342.44 ms | 6.36x |
+| decode_b1_ctx512 | 52.07 ms | 8.24 ms | 6.32x |
+| decode_b32_ctx256 | 94.97 ms | 14.31 ms | 6.65x |
+
+Our absolute times match the previous run within noise; the geomean moved mostly because the baseline's decode_b1
+time varies between runs (41-52 ms). gdn_prefill: 5.96 / 13.32 / 24.01 ms (was 6.03 / 13.88 / 25.12 ms on the same
+runtime); its ratio reads 3.46x because the baseline measured 21.9 ms at 1x4096 this time (26.1 ms before).
