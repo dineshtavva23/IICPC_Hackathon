@@ -54,7 +54,7 @@ for B, T in [(1, 4096), (8, 512)]:
     t_o = ms(lambda: gp._chunk_o_kernel[(NT, B * H, D // gp.BVO)](qd, at, hst, vn, o, T, NT, H=H, D=D, BT=gp.BT,
                                                                     BV=gp.BVO, LOWP=gp.LOWP, num_warps=gp.O_WARPS,
                                                                     num_stages=1))
-    for st_ in (1, 2, 3):
+    for st_ in (1, 2):
         try:
             t2 = ms(lambda: gp._chunk_h_kernel[(D // gp.BV, B * H)](u, w, kd, cd, hst, vn, st, NT, H=H, D=D,
                                                                       BT=gp.BT, BV=gp.BV, LOWP=gp.LOWP,

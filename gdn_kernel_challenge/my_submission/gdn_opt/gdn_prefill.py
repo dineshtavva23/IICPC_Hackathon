@@ -38,9 +38,7 @@ and 3 take fp16 inputs and accumulate in fp32 (the T4 has fp16 tensor cores but 
 tensors are fp16; the state S itself always stays fp32.
 
 Registers: kernel 1 streams q and k through in BK-column slices (one pass for the norms, one for the Gram matrices
-k k^T and q k^T), so it never holds whole 32x128 tiles; holding them made it spill heavily on sm_75. Kernel 3 is
-software-pipelined
-(num_stages=2): the next chunk's w, u and kd are loaded while the current state update runs.
+k k^T and q k^T), so it never holds whole 32x128 tiles; holding them made it spill heavily on sm_75.
 
 Addressing: per-program bases are int64 scalars, per-element tile offsets are int32 (fewer registers).
 """
@@ -55,7 +53,6 @@ BV = 32         # value-dimension slice per state-pass program
 A_WARPS = 4
 UW_WARPS = 4
 SCAN_WARPS = 8   # h kernel
-H_STAGES = 2     # prefetch the next chunk's w / u / kd while the state update runs
 BVO = 32
 O_WARPS = 8      # 4 warps spill registers in the fp16 output matmuls on sm_75
 
@@ -289,7 +286,7 @@ def _scan(qkv, H, parts, lowp=LOWP, bv=BV, sw=SCAN_WARPS, info=None, bvo=BVO, ow
     vn = torch.empty_like(u)
     state = torch.empty(B, H, D, D, dtype=torch.float32, device=qkv.device)
     k1 = _chunk_h_kernel[(D // bv, B * H)](u, w, kd, cd, hst, vn, state, NT,
-                                           H=H, D=D, BT=BT, BV=bv, LOWP=lowp, num_warps=sw, num_stages=H_STAGES)
+                                           H=H, D=D, BT=BT, BV=bv, LOWP=lowp, num_warps=sw, num_stages=1)
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
     k2 = _chunk_o_kernel[(NT, B * H, D // bvo)](qd, attn, hst, vn, o, T, NT,
                                                 H=H, D=D, BT=BT, BV=bvo, LOWP=lowp, num_warps=ow, num_stages=1)
