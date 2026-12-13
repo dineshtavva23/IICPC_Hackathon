@@ -8,7 +8,8 @@ and write S exactly once. One program owns a [128 key, BV value] column slice of
     kv    =  S^T k   (reduce over keys)         what the state predicts for v
     S    +=  k (beta (v - kv))^T                delta-rule update
     o     =  S^T q                              from the updated state
-All math is fp32, like the reference; only o is rounded to bf16. Value columns are independent, so slicing over
+All math is fp32, like the reference; only o is rounded to bf16. The state is read and written in whatever dtype
+it is stored in (fp32 for the kernel API; the backbone keeps it in fp16 to halve the memory traffic). Value columns are independent, so slicing over
 them needs no communication between programs.
 """
 import torch
@@ -39,12 +40,12 @@ def _gdn_decode_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, S_ptr, o_p
     beta = 1.0 / (1.0 + tl.exp(-tl.load(b_ptr + bh).to(tl.float32)))
 
     sp = S_ptr + bh.to(tl.int64) * D * D + kd[:, None] * D + vd[None, :]
-    S = tl.load(sp) * tl.exp(g)
+    S = tl.load(sp).to(tl.float32) * tl.exp(g)
     kv = tl.sum(S * k[:, None], axis=0)
     delta = (v - kv) * beta
     S = S + k[:, None] * delta[None, :]
     o = tl.sum(S * q[:, None], axis=0)
-    tl.store(sp, S)
+    tl.store(sp, S.to(S_ptr.dtype.element_ty))
     tl.store(o_ptr + bh.to(tl.int64) * D + vd, o.to(o_ptr.dtype.element_ty))
 
 

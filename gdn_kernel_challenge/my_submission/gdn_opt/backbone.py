@@ -24,6 +24,7 @@ from .gdn_prefill import gdn_prefill
 from .rmsnorm import gated_rmsnorm
 
 PREFILL_TOKENS = 16384
+STATE_DTYPE = torch.float16   # GDN recurrent state in the decode cache (math stays fp32; halves state traffic)
 
 
 def _rms_zc(x, w1, eps, dt):
@@ -82,7 +83,7 @@ class Backbone:
         d, dev, dt = self.d, self.dev, self.dt
         self.key, self.graph, self.graph_out = (B, max_len), None, None
         self.conv = {i: torch.empty(B, self.C, d.conv_k, device=dev, dtype=dt) for i in d.gdn_layers}
-        self.ssm = {i: torch.empty(B, d.lin_heads, d.lin_dk, d.lin_dv, device=dev, dtype=torch.float32)
+        self.ssm = {i: torch.empty(B, d.lin_heads, d.lin_dk, d.lin_dv, device=dev, dtype=STATE_DTYPE)
                     for i in d.gdn_layers}
         self.kc = {i: torch.zeros(B, d.n_kv_heads, max_len, d.head_dim, device=dev, dtype=dt) for i in d.attn_layers}
         self.vc = {i: torch.zeros_like(self.kc[i]) for i in d.attn_layers}
