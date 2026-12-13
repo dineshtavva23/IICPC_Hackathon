@@ -48,14 +48,16 @@ for B, T in [(1, 4096), (8, 512), (2, 1000), (3, 1)]:
     ref = sdpa(q.float(), k.float(), v.float())
     print(f"B={B} T={T}: sdpa {timeit(lambda: sdpa(q, k, v)):7.3f} ms  "
           f"err {(sdpa(q, k, v).float() - ref).abs().max().item():.2e}")
-    for bm, bn, w, st in [(64, 32, 8, 1), (64, 32, 4, 1), (32, 32, 4, 1), (64, 64, 8, 1), (128, 32, 8, 1),
-                          (64, 32, 8, 2), (32, 64, 4, 1)]:
+    for bm, bn, bd, dv, w, st in [(64, 32, 64, 128, 4, 1), (64, 32, 64, 256, 8, 1), (32, 32, 64, 256, 4, 1),
+                                  (64, 64, 64, 128, 4, 1), (64, 32, 32, 128, 4, 1), (128, 32, 64, 128, 8, 1),
+                                  (64, 32, 64, 128, 4, 2), (64, 64, 32, 128, 8, 1)]:
         info = {}
+        cfg = f"bm={bm:3d} bn={bn:2d} bd={bd:2d} dv={dv:3d} w={w} st={st}"
         try:
-            o = causal_attention(q, k, v, scale, bm, bn, w, st, info)
+            o = causal_attention(q, k, v, scale, bm, bn, bd, dv, w, st, info)
             err = (o.float() - ref).abs()
-            t = timeit(lambda: causal_attention(q, k, v, scale, bm, bn, w, st))
-            print(f"  bm={bm:3d} bn={bn:2d} w={w} st={st}: {t:7.3f} ms  err max {err.max().item():.2e} "
+            t = timeit(lambda: causal_attention(q, k, v, scale, bm, bn, bd, dv, w, st))
+            print(f"  {cfg}: {t:7.3f} ms  err max {err.max().item():.2e} "
                   f"mean {err.mean().item():.2e}  regs {info['regs']} spills {info['spills']}")
         except Exception as ex:  # noqa: BLE001
-            print(f"  bm={bm:3d} bn={bn:2d} w={w} st={st}: {type(ex).__name__}: {str(ex)[:120]}")
+            print(f"  {cfg}: {type(ex).__name__}: {str(ex)[:100]}")
