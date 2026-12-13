@@ -4,7 +4,8 @@ Same model as gdnbench/model.py, restructured for speed:
   * Fused projections: per Gated DeltaNet layer one matmul for in_proj_qkv | z | b | a, per attention layer one for
     q | k | v, per MLP one for gate | up. Weights are concatenated once in __init__ (not timed).
   * Compute dtype: fp16 on GPUs without bf16 tensor cores (compute capability < 8.0, e.g. T4), bf16 otherwise. The
-    residual stream is kept in fp32; norms are computed in fp32.
+    residual stream is kept in fp32; norms are computed in fp32. Residual add + RMSNorm and silu(gate) * up are fused
+    Triton kernels (gdn_opt/fused.py).
   * Our part-1 kernels for the five slots (gdn_opt/*).
   * Decode: one step is written with static shapes only (position, attention mask and cache writes all live on the
     GPU), so after the first (eager) step of a batch it is captured once in a CUDA graph and replayed. The graph and
@@ -17,6 +18,7 @@ import torch
 import torch.nn.functional as F
 
 from .conv import conv1d_decode, conv1d_prefill
+from .fused import add_rmsnorm, silu_mul
 from .gdn_decode import gdn_decode
 from .gdn_prefill import gdn_prefill
 from .rmsnorm import gated_rmsnorm
@@ -98,11 +100,10 @@ class Backbone:
         xr = x[..., :rd]
         return torch.cat((xr * cos + _rotate_half(xr) * sin, x[..., rd:]), dim=-1)
 
-    def _mlp(self, L, h):
-        I = self.d.intermediate
-        x = _rms_zc(h, L["post_norm"], self.d.eps, self.dt)
-        gu = F.linear(x, L["gate_up"])
-        return h + F.linear(F.silu(gu[..., :I]) * gu[..., I:], L["down"]).float()
+    def _mlp(self, L, h, x):
+        """h += x; returns the MLP output for the new h (to be added by the next add_rmsnorm)."""
+        y = add_rmsnorm(h, x, L["post_norm"], self.d.eps, self.dt)
+        return F.linear(silu_mul(F.linear(y, L["gate_up"])), L["down"])
 
     def _split_gdn(self, p):
         C, Z, H = self.C, self.Z, self.d.lin_heads
@@ -140,9 +141,10 @@ class Backbone:
     def _prefill_rows(self, ids, rows, cos, sin):
         d, dt = self.d, self.dt
         B, T = ids.shape
-        h = F.embedding(ids, self.embed).float()
+        h = F.embedding(ids, self.embed).float()                                 # fp32 residual stream
+        x = None                                                                 # pending residual update
         for i, L in enumerate(self.layers):
-            x = _rms_zc(h, L["in_norm"], d.eps, dt)
+            x = add_rmsnorm(h, x, L["in_norm"], d.eps, dt)
             if L["type"] == "linear_attention":
                 qkv, z, b, a = self._split_gdn(F.linear(x, L["w_in"]))
                 qkv, conv_state = conv1d_prefill(qkv, L["conv_w"])
@@ -162,9 +164,9 @@ class Backbone:
                 o = F.scaled_dot_product_attention(q, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1),
                                                    is_causal=True, scale=d.head_dim ** -0.5)
                 x = F.linear(o.transpose(1, 2).reshape(B, T, -1) * torch.sigmoid(gate), L["o"])
-            h = self._mlp(L, h + x.float())
-        h = _rms_zc(h[:, -1], self.final_norm, d.eps, dt)
-        return F.linear(h, self.embed)
+            x = self._mlp(L, h, x)
+        y = add_rmsnorm(h[:, -1].contiguous(), x[:, -1].contiguous(), self.final_norm, d.eps, dt)
+        return F.linear(y, self.embed)
 
     # ------------------------------------------------------------------ decode
     def _step(self):
@@ -174,10 +176,11 @@ class Backbone:
         pos = self.pos
         cos, sin = self._rope(pos.float())                                       # [1, rd]
         self.mask.index_fill_(0, pos, True)
-        h = F.embedding(self.ids, self.embed).float()                            # [B, hidden]
+        h = F.embedding(self.ids, self.embed).float()                            # [B, hidden] fp32
         rep = d.n_heads // d.n_kv_heads
+        x = None
         for i, L in enumerate(self.layers):
-            x = _rms_zc(h, L["in_norm"], d.eps, dt)
+            x = add_rmsnorm(h, x, L["in_norm"], d.eps, dt)
             if L["type"] == "linear_attention":
                 qkv, z, b, a = self._split_gdn(F.linear(x, L["w_in"]))
                 qkv = conv1d_decode(qkv, self.conv[i], L["conv_w"])
@@ -196,9 +199,9 @@ class Backbone:
                                                    self.vc[i], attn_mask=self.mask[None, None, None],
                                                    scale=d.head_dim ** -0.5)
                 x = F.linear(o.reshape(B, -1) * torch.sigmoid(gate), L["o"])
-            h = self._mlp(L, h + x.float())
+            x = self._mlp(L, h, x)
         self.pos.add_(1)
-        return F.linear(_rms_zc(h, self.final_norm, d.eps, dt), self.embed)
+        return F.linear(add_rmsnorm(h, x, self.final_norm, d.eps, dt), self.embed)
 
     @torch.no_grad()
     def decode(self, input_ids):

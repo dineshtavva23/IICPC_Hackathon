@@ -45,7 +45,7 @@ import triton.language as tl
 BT = 32         # chunk length; the algorithm is exact for any chunk length (the blockwise inverse assumes BT = 32)
 LOWP = True     # fp16-input / fp32-accumulate matmuls outside the inverse
 BK = 32         # column slice width for the Gram matrices in kernel 1
-BV = 16         # value-dimension slice per scan program
+BV = 32         # value-dimension slice per state-pass program
 A_WARPS = 4
 UW_WARPS = 4
 SCAN_WARPS = 8   # h kernel
