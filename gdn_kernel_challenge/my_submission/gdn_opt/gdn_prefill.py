@@ -138,7 +138,7 @@ def _chunk_scan_kernel(u_ptr, w_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr, o_ptr, S_
     tl.store(sb + (DH + dh)[:, None] * D + dv[None, :], S1)
 
 
-def gdn_prefill(qkv, a, b, A_log, dt_bias):
+def _prep(qkv, a, b, A_log, dt_bias):
     B, T, C = qkv.shape
     H = A_log.numel()
     D = C // (3 * H)
@@ -152,9 +152,27 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
     cd = torch.empty(B * H, NT, **f32)
     _chunk_prep_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, u, w, qd, kd, attn, cd, T, NT, D ** -0.5,
                                      H=H, D=D, BT=BT, num_warps=4, num_stages=1)
+    return u, w, qd, kd, attn, cd
+
+
+def _scan(qkv, H, parts):
+    B, T, C = qkv.shape
+    D = C // (3 * H)
+    NT = triton.cdiv(T, BT)
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
-    state = torch.empty(B, H, D, D, **f32)
+    state = torch.empty(B, H, D, D, dtype=torch.float32, device=qkv.device)
     BV = 32
-    _chunk_scan_kernel[(D // BV, B * H)](u, w, qd, kd, attn, cd, o, state, T, NT,
+    _chunk_scan_kernel[(D // BV, B * H)](*parts, o, state, T, NT,
                                          H=H, D=D, BT=BT, BV=BV, num_warps=4, num_stages=1)
     return o, state
+
+
+def gdn_prefill(qkv, a, b, A_log, dt_bias):
+    return _scan(qkv, A_log.numel(), _prep(qkv, a, b, A_log, dt_bias))
+
+
+def profile_parts(qkv, a, b, A_log, dt_bias, timer):
+    """Per-kernel times, for tools/bench_prefill.py."""
+    parts = _prep(qkv, a, b, A_log, dt_bias)
+    return {"prep": timer(lambda: _prep(qkv, a, b, A_log, dt_bias)),
+            "scan": timer(lambda: _scan(qkv, A_log.numel(), parts))}
