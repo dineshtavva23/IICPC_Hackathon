@@ -39,8 +39,8 @@ for B, T in [(1, 4096), (4, 2048), (1, 16384)]:
     o_ref, S_ref = reference.gdn_prefill(qkv, a, b, A_log, dt_bias)
     print(f"B={B} T={T}  (reference {ms(lambda: reference.gdn_prefill(qkv, a, b, A_log, dt_bias), 3):.2f} ms)")
     args = (qkv, a, b, A_log, dt_bias)
-    for lowp, bv, sw, bvo, ow in [(0, 16, 8, 64, 4), (1, 16, 8, 64, 4), (1, 32, 8, 64, 4), (1, 16, 4, 64, 4),
-                                  (1, 32, 4, 64, 4), (1, 16, 8, 32, 4), (1, 16, 8, 128, 8)]:
+    for lowp, bv, sw, bvo, ow in [(1, 32, 8, 64, 8), (1, 32, 8, 32, 8), (1, 32, 8, 128, 8), (1, 32, 8, 64, 4),
+                                  (0, 32, 8, 64, 4)]:
         aw, uw = 4, 4
         cfg = dict(lowp=bool(lowp), bv=bv, aw=aw, uw=uw, sw=sw, bvo=bvo, ow=ow)
         try:

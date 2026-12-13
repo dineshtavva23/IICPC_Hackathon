@@ -50,7 +50,7 @@ A_WARPS = 4
 UW_WARPS = 4
 SCAN_WARPS = 8   # h kernel
 BVO = 64
-O_WARPS = 4
+O_WARPS = 8      # 4 warps spill registers in the fp16 output matmuls on sm_75
 
 
 @triton.jit
