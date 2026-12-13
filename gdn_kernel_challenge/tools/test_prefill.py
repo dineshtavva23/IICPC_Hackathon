@@ -66,7 +66,7 @@ for B, T in [(1, 1), (1, 32), (2, 37), (1, 200)]:
     ref, NT = torch_intermediates(qkv, a, b, A_log, dt_bias)
     print(f"--- B={B} T={T} (NT={NT})")
 
-    u, w, qd, kd, attn, cd = gp._prep(qkv, a, b, A_log, dt_bias, lowp=False, mode=0)
+    u, w, qd, kd, attn, cd = gp._prep(qkv, a, b, A_log, dt_bias, lowp=False)
     torch.cuda.synchronize()
     got = dict(u=u.view(B * H, NT, BT, D), w=w.view(B * H, NT, BT, D), qd=qd.view(B * H, NT, BT, D),
                kd=kd.view(B * H, NT, BT, D), attn=attn, cd=cd)
