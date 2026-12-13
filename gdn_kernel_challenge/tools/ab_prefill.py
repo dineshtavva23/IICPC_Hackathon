@@ -1,6 +1,8 @@
 """A/B-time gdn_prefill at two git revisions in one process (run from gdn_kernel_challenge/).
 
-    python tools/ab_prefill.py OLD_REV [NEW_REV]      (NEW_REV defaults to the working tree)
+    python tools/ab_prefill.py OLD_REV [NEW_REV] [NAME=VALUE ...]
+NEW_REV defaults to the working tree ("-" also means the working tree); NAME=VALUE overrides an int module constant
+of the new version (e.g. H_STAGES=1) to isolate one change.
 
 Colab T4 timings drift by tens of percent between runs (clock ramp-up, shared hosts), so comparing numbers from
 separate runs is unreliable. This warms the GPU up, then alternates the two versions for several rounds and reports
@@ -45,8 +47,13 @@ def ms(fn, n=10):
     return s.elapsed_time(e) / n
 
 
-old = load(sys.argv[1], "gp_old")
-new = load(sys.argv[2] if len(sys.argv) > 2 else None, "gp_new")
+pos = [x for x in sys.argv[1:] if "=" not in x]
+old = load(pos[0], "gp_old")
+new = load(pos[1] if len(pos) > 1 and pos[1] != "-" else None, "gp_new")
+for kv in (x for x in sys.argv[1:] if "=" in x):
+    k, v = kv.split("=")
+    setattr(new, k, int(v))
+    print(f"new: {k} = {v}")
 x = torch.randn(4096, 4096, device="cuda", dtype=torch.float16)
 for _ in range(200):                                    # ~1 s of matmuls: let the clocks settle
     x @ x
