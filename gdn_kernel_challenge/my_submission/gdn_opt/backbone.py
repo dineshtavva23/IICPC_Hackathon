@@ -1,0 +1,214 @@
+"""Our Qwen3.5-0.8B backbone (part 2).
+
+Same model as gdnbench/model.py, restructured for speed:
+  * Fused projections: per Gated DeltaNet layer one matmul for in_proj_qkv | z | b | a, per attention layer one for
+    q | k | v, per MLP one for gate | up. Weights are concatenated once in __init__ (not timed).
+  * Compute dtype: fp16 on GPUs without bf16 tensor cores (compute capability < 8.0, e.g. T4), bf16 otherwise. The
+    residual stream is kept in fp32; norms are computed in fp32.
+  * Our part-1 kernels for the five slots (gdn_opt/*).
+  * Decode: one step is written with static shapes only (position, attention mask and cache writes all live on the
+    GPU), so after the first (eager) step of a batch it is captured once in a CUDA graph and replayed. The graph and
+    the cache buffers are reused while batch size and max_len stay the same.
+  * Decode attention runs over the whole preallocated cache with a boolean mask of the filled positions, and puts
+    the query heads of each KV group in SDPA's query-length dimension (no GQA copy of the cache).
+  * Prefill runs in batch slices of at most PREFILL_TOKENS tokens, which bounds activation memory for large B x T.
+"""
+import torch
+import torch.nn.functional as F
+
+from .conv import conv1d_decode, conv1d_prefill
+from .gdn_decode import gdn_decode
+from .gdn_prefill import gdn_prefill
+from .rmsnorm import gated_rmsnorm
+
+PREFILL_TOKENS = 16384
+
+
+def _rms_zc(x, w1, eps, dt):
+    """Qwen3.5 zero-centred RMSNorm, in fp32: x / rms(x) * (1 + w). w1 = 1 + w, precomputed in fp32."""
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * w1).to(dt)
+
+
+def _rotate_half(x):
+    h = x.shape[-1] // 2
+    return torch.cat((-x[..., h:], x[..., :h]), dim=-1)
+
+
+class Backbone:
+    def __init__(self, weights, dims):
+        d = self.d = dims
+        W = weights
+        dev = W["embed_tokens.weight"].device
+        self.dt = dt = torch.float16 if torch.cuda.get_device_capability(dev) < (8, 0) else torch.bfloat16
+        cvt = lambda t: t.to(dt).contiguous()                                   # noqa: E731
+        one_plus = lambda t: (1.0 + t.float()).contiguous()                      # noqa: E731
+        self.embed = cvt(W["embed_tokens.weight"])
+        self.final_norm = one_plus(W["norm.weight"])
+        self.C = d.conv_dim
+        self.Z = d.lin_heads * d.lin_dv
+        self.layers = []
+        for i, t in enumerate(d.layer_types):
+            p = f"layers.{i}."
+            L = dict(type=t, in_norm=one_plus(W[p + "input_layernorm.weight"]),
+                     post_norm=one_plus(W[p + "post_attention_layernorm.weight"]),
+                     gate_up=cvt(torch.cat([W[p + "mlp.gate_proj.weight"], W[p + "mlp.up_proj.weight"]])),
+                     down=cvt(W[p + "mlp.down_proj.weight"]))
+            if t == "linear_attention":
+                q = p + "linear_attn."
+                L.update(w_in=cvt(torch.cat([W[q + "in_proj_qkv.weight"], W[q + "in_proj_z.weight"],
+                                             W[q + "in_proj_b.weight"], W[q + "in_proj_a.weight"]])),
+                         out=cvt(W[q + "out_proj.weight"]),
+                         conv_w=cvt(W[q + "conv1d.weight"].squeeze(1)),
+                         A_log=W[q + "A_log"].float().contiguous(),
+                         dt_bias=W[q + "dt_bias"].float().contiguous(),
+                         norm_w=W[q + "norm.weight"].float().contiguous())
+            else:
+                q = p + "self_attn."
+                L.update(w_qkv=cvt(torch.cat([W[q + "q_proj.weight"], W[q + "k_proj.weight"], W[q + "v_proj.weight"]])),
+                         o=cvt(W[q + "o_proj.weight"]),
+                         q_norm=one_plus(W[q + "q_norm.weight"]), k_norm=one_plus(W[q + "k_norm.weight"]))
+            self.layers.append(L)
+        self.inv_freq = 1.0 / (d.rope_theta ** (torch.arange(0, d.rotary_dim, 2, dtype=torch.float, device=dev)
+                                                / d.rotary_dim))
+        self.dev = dev
+        self.key = None             # (B, max_len) of the current buffers / graph
+        self.graph = None
+
+    # ------------------------------------------------------------------ buffers
+    def _alloc(self, B, max_len):
+        d, dev, dt = self.d, self.dev, self.dt
+        self.key, self.graph, self.graph_out = (B, max_len), None, None
+        self.conv = {i: torch.empty(B, self.C, d.conv_k, device=dev, dtype=dt) for i in d.gdn_layers}
+        self.ssm = {i: torch.empty(B, d.lin_heads, d.lin_dk, d.lin_dv, device=dev, dtype=torch.float32)
+                    for i in d.gdn_layers}
+        self.kc = {i: torch.zeros(B, d.n_kv_heads, max_len, d.head_dim, device=dev, dtype=dt) for i in d.attn_layers}
+        self.vc = {i: torch.zeros_like(self.kc[i]) for i in d.attn_layers}
+        self.mask = torch.zeros(max_len, device=dev, dtype=torch.bool)
+        self.pos = torch.zeros(1, device=dev, dtype=torch.long)
+        self.ids = torch.zeros(B, device=dev, dtype=torch.long)
+
+    def _rope(self, pos_f):
+        freqs = pos_f[:, None] * self.inv_freq[None]
+        emb = torch.cat((freqs, freqs), dim=-1)
+        return emb.cos().to(self.dt), emb.sin().to(self.dt)
+
+    def _apply_rope(self, x, cos, sin):
+        rd = self.d.rotary_dim
+        xr = x[..., :rd]
+        return torch.cat((xr * cos + _rotate_half(xr) * sin, x[..., rd:]), dim=-1)
+
+    def _mlp(self, L, h):
+        I = self.d.intermediate
+        x = _rms_zc(h, L["post_norm"], self.d.eps, self.dt)
+        gu = F.linear(x, L["gate_up"])
+        return h + F.linear(F.silu(gu[..., :I]) * gu[..., I:], L["down"]).float()
+
+    def _split_gdn(self, p):
+        C, Z, H = self.C, self.Z, self.d.lin_heads
+        return (p[..., :C].contiguous(), p[..., C:C + Z].contiguous(), p[..., C + Z:C + Z + H].contiguous(),
+                p[..., C + Z + H:].contiguous())
+
+    def _attn_proj(self, L, x, shape):
+        d = self.d
+        nq, nk = d.n_heads * 2 * d.head_dim, d.n_kv_heads * d.head_dim
+        p = F.linear(x, L["w_qkv"])
+        qg = p[..., :nq].reshape(*shape, d.n_heads, 2 * d.head_dim)
+        q, gate = qg[..., :d.head_dim], qg[..., d.head_dim:].reshape(*shape, -1)
+        q = _rms_zc(q, L["q_norm"], d.eps, self.dt)
+        k = _rms_zc(p[..., nq:nq + nk].reshape(*shape, d.n_kv_heads, d.head_dim), L["k_norm"], d.eps, self.dt)
+        v = p[..., nq + nk:].reshape(*shape, d.n_kv_heads, d.head_dim)
+        return q, k, v, gate
+
+    # ------------------------------------------------------------------ prefill
+    @torch.no_grad()
+    def prefill(self, input_ids, max_len):
+        B, T = input_ids.shape
+        if self.key != (B, max_len):
+            self.key = self.graph = None           # free the previous batch's buffers before allocating new ones
+            self.conv = self.ssm = self.kc = self.vc = None
+            self._alloc(B, max_len)
+        self.mask.zero_()
+        self.mask[:T] = True
+        self.pos.fill_(T)
+        cos, sin = self._rope(torch.arange(T, device=self.dev, dtype=torch.float))
+        step = max(1, PREFILL_TOKENS // T)
+        out = [self._prefill_rows(input_ids[s:s + step], slice(s, min(B, s + step)), cos, sin)
+               for s in range(0, B, step)]
+        return torch.cat(out) if len(out) > 1 else out[0]
+
+    def _prefill_rows(self, ids, rows, cos, sin):
+        d, dt = self.d, self.dt
+        B, T = ids.shape
+        h = F.embedding(ids, self.embed).float()
+        for i, L in enumerate(self.layers):
+            x = _rms_zc(h, L["in_norm"], d.eps, dt)
+            if L["type"] == "linear_attention":
+                qkv, z, b, a = self._split_gdn(F.linear(x, L["w_in"]))
+                qkv, conv_state = conv1d_prefill(qkv, L["conv_w"])
+                o, ssm = gdn_prefill(qkv, a, b, L["A_log"], L["dt_bias"])
+                self.conv[i][rows] = conv_state
+                self.ssm[i][rows] = ssm
+                y = gated_rmsnorm(o.reshape(-1, d.lin_dv), z.reshape(-1, d.lin_dv), L["norm_w"], d.eps)
+                x = F.linear(y.reshape(B, T, -1), L["out"])
+            else:
+                q, k, v, gate = self._attn_proj(L, x, (B, T))
+                q = self._apply_rope(q.transpose(1, 2), cos, sin)
+                k = self._apply_rope(k.transpose(1, 2), cos, sin)
+                v = v.transpose(1, 2)
+                self.kc[i][rows, :, :T] = k
+                self.vc[i][rows, :, :T] = v
+                rep = d.n_heads // d.n_kv_heads
+                o = F.scaled_dot_product_attention(q, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1),
+                                                   is_causal=True, scale=d.head_dim ** -0.5)
+                x = F.linear(o.transpose(1, 2).reshape(B, T, -1) * torch.sigmoid(gate), L["o"])
+            h = self._mlp(L, h + x.float())
+        h = _rms_zc(h[:, -1], self.final_norm, d.eps, dt)
+        return F.linear(h, self.embed)
+
+    # ------------------------------------------------------------------ decode
+    def _step(self):
+        """One decode step with static shapes: reads self.ids and self.pos, updates every cache in place."""
+        d, dt = self.d, self.dt
+        B = self.ids.shape[0]
+        pos = self.pos
+        cos, sin = self._rope(pos.float())                                       # [1, rd]
+        self.mask.index_fill_(0, pos, True)
+        h = F.embedding(self.ids, self.embed).float()                            # [B, hidden]
+        rep = d.n_heads // d.n_kv_heads
+        for i, L in enumerate(self.layers):
+            x = _rms_zc(h, L["in_norm"], d.eps, dt)
+            if L["type"] == "linear_attention":
+                qkv, z, b, a = self._split_gdn(F.linear(x, L["w_in"]))
+                qkv = conv1d_decode(qkv, self.conv[i], L["conv_w"])
+                o = gdn_decode(qkv, a, b, L["A_log"], L["dt_bias"], self.ssm[i])
+                y = gated_rmsnorm(o.reshape(-1, d.lin_dv), z.reshape(-1, d.lin_dv), L["norm_w"], d.eps)
+                x = F.linear(y.reshape(B, -1), L["out"])
+            else:
+                q, k, v, gate = self._attn_proj(L, x, (B,))
+                q = self._apply_rope(q[:, :, None], cos, sin)                    # [B, nH, 1, hd]
+                k = self._apply_rope(k[:, :, None], cos, sin)
+                self.kc[i].index_copy_(2, pos, k)
+                self.vc[i].index_copy_(2, pos, v[:, :, None])
+                # one query token: the `rep` query heads of a KV group attend to the same keys, so they go in
+                # SDPA's query-length dimension instead of copying the cache `rep` times
+                o = F.scaled_dot_product_attention(q.reshape(B, d.n_kv_heads, rep, d.head_dim), self.kc[i],
+                                                   self.vc[i], attn_mask=self.mask[None, None, None],
+                                                   scale=d.head_dim ** -0.5)
+                x = F.linear(o.reshape(B, -1) * torch.sigmoid(gate), L["o"])
+            h = self._mlp(L, h + x.float())
+        self.pos.add_(1)
+        return F.linear(_rms_zc(h, self.final_norm, d.eps, dt), self.embed)
+
+    @torch.no_grad()
+    def decode(self, input_ids):
+        self.ids.copy_(input_ids)
+        if self.graph is not None:
+            self.graph.replay()
+            return self.graph_out.clone()
+        out = self._step()                     # first step of these shapes: eager (also compiles / warms up)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):              # records the step; nothing runs until replay()
+            self.graph_out = self._step()
+        self.graph = g
+        return out

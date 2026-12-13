@@ -1,7 +1,6 @@
 """Our submission: the five Gated DeltaNet kernels (part 1) and the backbone (part 2).
 
-Kernels live in gdn_opt/, one module per kernel family. A kernel still marked "baseline" below calls the
-organizers' reference implementation.
+Kernels live in gdn_opt/, one module per kernel family; the backbone is gdn_opt/backbone.py.
 """
 from gdn_opt.conv import conv1d_decode as _conv1d_decode, conv1d_prefill as _conv1d_prefill
 from gdn_opt.gdn_decode import gdn_decode as _gdn_decode
@@ -35,18 +34,6 @@ def gated_rmsnorm(x, z, weight, eps):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Part 2 (optional): your own backbone for the end-to-end evaluation (contract: GDN_Kernel_Challenge.pdf, section 4).
-# Without a class named `Backbone`, the end-to-end part runs the organizers' pipeline with the five kernels above.
-# This version is exactly that, written out, so you can see the interface; replace it with your optimized model.
-from gdnbench.backbone import SlotBackbone                                     # noqa: E402
-from gdnbench.slots import Slots                                               # noqa: E402
-
-
-class Backbone(SlotBackbone):
-    def __init__(self, weights, dims):
-        # weights: your private copy of the bf16 weights ({name: CUDA tensor}); re-layout or quantize them here if you like
-        my_kernels = Slots(conv1d_prefill, conv1d_decode, gdn_prefill, gdn_decode, gated_rmsnorm)
-        super().__init__(weights, dims, my_kernels)
-
-    # prefill(input_ids [B, T], max_len) -> logits [B, vocab]   and   decode(input_ids [B]) -> logits [B, vocab]
-    # are inherited from SlotBackbone; override them in your own backbone.
+# Part 2: our backbone (gdn_opt/backbone.py): fused projections, fp16 tensor-core matmuls on pre-Ampere GPUs, our
+# kernels in the five slots, and CUDA-graph decode steps.
+from gdn_opt.backbone import Backbone  # noqa: E402,F401
