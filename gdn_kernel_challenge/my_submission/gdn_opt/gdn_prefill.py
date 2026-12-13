@@ -25,9 +25,12 @@ its [128, BV] slice of the state S in registers for the whole sequence and per c
     vn = u - w S,   o = qd S + attn vn,   S = e^(gc_last) S + kd^T vn
 writing o in bf16 and the final S in fp32.
 
-Precision: A and its inverse are always computed in fp32 (IEEE). With LOWP=True every other matmul takes fp16 inputs
-and accumulates in fp32 (the T4 has fp16 tensor cores but no fp32/tf32 ones), and the scratch tensors are fp16; the
-state S itself always stays fp32.
+Precision: k k^T and the inverse use INV_MODE: 0 = fp32 FMA matmuls (IEEE), 1 = "split fp16": each fp32 operand is
+split into an fp16 high part and an fp16 low part and a b ~ a_hi b_hi + a_hi b_lo + a_lo b_hi, three tensor-core
+matmuls with ~22-bit accuracy (the same idea as 3xTF32 on Ampere), 2 = plain fp16 inputs. With LOWP=True every other
+matmul takes fp16 inputs and accumulates in fp32 (the T4 has fp16 tensor cores but no fp32/tf32 ones), and the
+scratch tensors are fp16; the state S itself always stays fp32. On T4, Triton runs fp32 matmuls on FMA units and
+keeps whole operand rows in registers, which spills; the tensor-core paths stage operands through shared memory.
 
 Addressing: per-program bases are int64 scalars, per-element tile offsets are int32 (fewer registers).
 """
@@ -37,6 +40,7 @@ import triton.language as tl
 
 BT = 32         # chunk length; the algorithm is exact for any chunk length (the blockwise inverse assumes BT = 32)
 LOWP = True     # fp16-input / fp32-accumulate matmuls outside the inverse
+INV_MODE = 1    # k k^T and inverse matmuls: 0 fp32 FMA, 1 split fp16 (3 tensor-core passes), 2 plain fp16
 BV = 16         # value-dimension slice per scan program
 A_WARPS = 4
 UW_WARPS = 4
@@ -52,8 +56,25 @@ def _mm(a, b, LOWP: tl.constexpr):
 
 
 @triton.jit
+def _mmx(a, b, MODE: tl.constexpr):
+    if MODE == 0:
+        return tl.dot(a, b, input_precision="ieee")
+    elif MODE == 1:
+        a_hi = a.to(tl.float16)
+        b_hi = b.to(tl.float16)
+        a_lo = (a - a_hi.to(tl.float32)).to(tl.float16)
+        b_lo = (b - b_hi.to(tl.float32)).to(tl.float16)
+        acc = tl.dot(a_hi, b_lo, out_dtype=tl.float32)
+        acc = tl.dot(a_lo, b_hi, acc, out_dtype=tl.float32)
+        return tl.dot(a_hi, b_hi, acc, out_dtype=tl.float32)
+    else:
+        return tl.dot(a.to(tl.float16), b.to(tl.float16), out_dtype=tl.float32)
+
+
+@triton.jit
 def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn_ptr, vec_ptr,
-                    T, NT, scale, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, LOWP: tl.constexpr):
+                    T, NT, scale, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, LOWP: tl.constexpr,
+                    MODE: tl.constexpr):
     i = tl.program_id(0)
     bh = tl.program_id(1)
     bi = bh // H
@@ -89,7 +110,7 @@ def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn
     lower = r[:, None] >= r[None, :]
     strict = r[:, None] > r[None, :]
     decay = tl.exp(tl.where(lower, gc[:, None] - gc[None, :], float("-inf")))
-    kk = tl.dot(k0, tl.trans(k0), input_precision="ieee") + tl.dot(k1, tl.trans(k1), input_precision="ieee")
+    kk = _mmx(k0, tl.trans(k0), MODE) + _mmx(k1, tl.trans(k1), MODE)
     qk = _mm(q0, tl.trans(k0), LOWP) + _mm(q1, tl.trans(k1), LOWP)
     A = tl.where(strict, kk * beta[:, None] * decay, 0.0)
     attn = qk * decay
@@ -100,8 +121,8 @@ def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn
     Ao = A - Ad                                        # the lower-left 16x16 block
     inv = eye
     for _ in range(15):                                # after step n, local rows <= n of each block are final
-        inv = eye - tl.dot(Ad, inv, input_precision="ieee")
-    inv = inv - tl.dot(inv, tl.dot(Ao, inv, input_precision="ieee"), input_precision="ieee")
+        inv = eye - _mmx(Ad, inv, MODE)
+    inv = inv - _mmx(inv, _mmx(Ao, inv, MODE), MODE)
 
     cb = bh.to(tl.int64) * NT + i
     sq = r[:, None] * BT + r[None, :]
@@ -195,7 +216,7 @@ def _chunk_scan_kernel(u_ptr, w_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr, o_ptr, S_
     tl.store(sb + (DH + dh)[:, None] * D + dv[None, :], S1)
 
 
-def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=None):
+def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=None, mode=INV_MODE):
     B, T, C = qkv.shape
     H = A_log.numel()
     D = C // (3 * H)
@@ -206,7 +227,8 @@ def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=No
     attn = torch.empty(B * H, NT, BT, BT, dtype=sd, device=dev)
     vec = torch.empty(B * H, NT, 4, BT, dtype=torch.float32, device=dev)
     k1 = _chunk_a_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, inv, attn, vec, T, NT, D ** -0.5,
-                                      H=H, D=D, BT=BT, LOWP=lowp, num_warps=aw, num_stages=1)
+                                      H=H, D=D, BT=BT, LOWP=lowp, MODE=mode, num_warps=aw,
+                                      num_stages=1)
     u = torch.empty(B * H, NT * BT, D, dtype=sd, device=dev)
     w = torch.empty_like(u)
     qd = torch.empty_like(u)
@@ -238,14 +260,16 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
     return _scan(qkv, A_log.numel(), _prep(qkv, a, b, A_log, dt_bias))
 
 
-def run(qkv, a, b, A_log, dt_bias, lowp=LOWP, bv=BV, aw=A_WARPS, uw=UW_WARPS, sw=SCAN_WARPS, info=None):
+def run(qkv, a, b, A_log, dt_bias, lowp=LOWP, bv=BV, aw=A_WARPS, uw=UW_WARPS, sw=SCAN_WARPS, info=None,
+        mode=INV_MODE):
     """gdn_prefill with explicit settings, for tools/bench_prefill.py."""
-    parts = _prep(qkv, a, b, A_log, dt_bias, lowp, aw, uw, info)
+    parts = _prep(qkv, a, b, A_log, dt_bias, lowp, aw, uw, info, mode)
     return _scan(qkv, A_log.numel(), parts, lowp, bv, sw, info)
 
 
-def profile_parts(qkv, a, b, A_log, dt_bias, timer, lowp=LOWP, bv=BV, aw=A_WARPS, uw=UW_WARPS, sw=SCAN_WARPS):
+def profile_parts(qkv, a, b, A_log, dt_bias, timer, lowp=LOWP, bv=BV, aw=A_WARPS, uw=UW_WARPS, sw=SCAN_WARPS,
+                  mode=INV_MODE):
     """Per-stage times, for tools/bench_prefill.py."""
-    parts = _prep(qkv, a, b, A_log, dt_bias, lowp, aw, uw)
-    return {"prep": timer(lambda: _prep(qkv, a, b, A_log, dt_bias, lowp, aw, uw)),
+    parts = _prep(qkv, a, b, A_log, dt_bias, lowp, aw, uw, None, mode)
+    return {"prep": timer(lambda: _prep(qkv, a, b, A_log, dt_bias, lowp, aw, uw, None, mode)),
             "scan": timer(lambda: _scan(qkv, A_log.numel(), parts, lowp, bv, sw))}
