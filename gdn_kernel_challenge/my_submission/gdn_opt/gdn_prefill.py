@@ -63,7 +63,8 @@ def _mm(a, b, LOWP: tl.constexpr):
 
 @triton.jit
 def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn_ptr, vec_ptr,
-                    T, NT, scale, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
+                    T, NT, scale, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
+                    GRAM_LOWP: tl.constexpr = False, SKIP_INV: tl.constexpr = False):
     i = tl.program_id(0)
     bh = tl.program_id(1)
     bi = bh // H
@@ -92,8 +93,12 @@ def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn
     for c in range(0, D, BK):                          # pass 2: Gram matrices of the normalized q, k
         ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32) * rk[:, None]
         qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32) * rq[:, None]
-        kk += tl.dot(ks, tl.trans(ks), input_precision="ieee")
-        qk += tl.dot(qs, tl.trans(ks), input_precision="ieee")
+        if GRAM_LOWP:
+            kk += tl.dot(ks.to(tl.float16), tl.trans(ks.to(tl.float16)), out_dtype=tl.float32)
+            qk += tl.dot(qs.to(tl.float16), tl.trans(ks.to(tl.float16)), out_dtype=tl.float32)
+        else:
+            kk += tl.dot(ks, tl.trans(ks), input_precision="ieee")
+            qk += tl.dot(qs, tl.trans(ks), input_precision="ieee")
 
     ab = (bi * T + t) * H + h
     x = tl.load(a_ptr + ab, mask=tm, other=0.0).to(tl.float32) + tl.load(dt_bias_ptr + h)
@@ -113,9 +118,12 @@ def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn
     Ad = tl.where(blk, A, 0.0)                         # the two 16x16 diagonal blocks
     Ao = A - Ad                                        # the lower-left 16x16 block
     inv = eye
-    for _ in range(15):                                # after step n, local rows <= n of each block are final
-        inv = eye - tl.dot(Ad, inv, input_precision="ieee")
-    inv = inv - tl.dot(inv, tl.dot(Ao, inv, input_precision="ieee"), input_precision="ieee")
+    if not SKIP_INV:                                   # SKIP_INV only exists to time the inverse (tools/)
+        for _ in range(15):                            # after step n, local rows <= n of each block are final
+            inv = eye - tl.dot(Ad, inv, input_precision="ieee")
+        inv = inv - tl.dot(inv, tl.dot(Ao, inv, input_precision="ieee"), input_precision="ieee")
+    else:
+        inv = inv + Ao * 0.0
 
     cb = bh.to(tl.int64) * NT + i
     sq = r[:, None] * BT + r[None, :]
