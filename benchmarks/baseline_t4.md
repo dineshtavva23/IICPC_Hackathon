@@ -73,3 +73,21 @@ and silu(gate)*up as Triton kernels.
 
 e2e correctness: top-1 1.0000 over 1712 positions, KL 4.85e-4. Output slice 32 instead of 64 measured ~0.4 ms
 faster at 1x4096 in tools/bench_prefill.py.
+
+## fp16 GDN decode state in the backbone (T4, 2026-12-13, commit 869cc90)
+
+Full `evaluate.py my_submission --quick`. e2e correctness: top-1 1.0000 over 1712 positions (strict 0.9766),
+KL 4.84e-4, PASS.
+
+| scenario | baseline | ours | speedup |
+|---|---|---|---|
+| prefill_b1_t4096 | 2406.13 ms | 378.44 ms | 6.36x |
+| prefill_b8_t512 | 2139.46 ms | 337.15 ms | 6.35x |
+| decode_b1_ctx512 | 41.38 ms | 8.22 ms | 5.03x |
+| decode_b32_ctx256 | 93.94 ms | 14.27 ms | 6.59x |
+
+End-to-end geomean 6.05x. decode_b32 went 17.12 -> 14.27 ms. decode_b1 is unchanged in absolute time (8.32 -> 8.22
+ms); its ratio moved only because the baseline measured 41.4 ms here vs 51.8 ms in the previous run.
+
+Kernels: conv1d_prefill 27.52x, conv1d_decode 5.37x, gdn_prefill 3.52x (4.34x / 2.60x / 3.85x), gdn_decode 5.11x,
+gated_rmsnorm 8.66x; all correct.
