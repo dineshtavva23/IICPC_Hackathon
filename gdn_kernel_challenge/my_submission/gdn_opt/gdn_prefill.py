@@ -8,12 +8,14 @@ g, beta and the in-chunk cumulative log-decay gc, then
     decay[i,j] = exp(gc_i - gc_j) for j <= i
     A          = beta_i (k_i . k_j) decay[i,j]          strictly lower triangular
     attn       = (q_i . k_j) decay[i,j]                 lower triangular incl. diagonal
-    (I + A)^-1 blockwise (the idea of flash-linear-attention's solve_tril): the kernel works on the chunk's two
-               16-token halves, so A = [[A00, 0], [A10, A11]]; it inverts I + A00 and I + A11 with the iteration
-               X <- I - Ann X on 16x16 tiles (strictly lower 16x16 blocks are nilpotent of order 16, so 15 steps are
+    (I + A)^-1 blockwise (the idea of flash-linear-attention's solve_tril): A of the chunk's two 16-token halves
+               is block lower triangular, A = [[A00, 0], [A10, A11]]; the kernel inverts I + A00 and I + A11 with
+               the iteration X <- I - Ann X on 16x16 tiles (strictly lower 16x16 blocks are nilpotent of order 16, so 15 steps are
                exact, and row by row it performs the same operations as forward substitution, so it is equally
-               stable; the two chains are interleaved), then the lower-left block is -X11 A10 X00. The always-zero
-               upper-right blocks of A and attn are never computed.
+               stable; the two chains are interleaved), then the lower-left block is -X11 A10 X00. A is written to the
+               (cache-hot) inv buffer and its three 16x16 blocks are read back as separate tiles, since register
+               tiles cannot be sliced; the Gram matrices stay one 32x32 pass (computing them per 16x16 block
+               reloads q and k and measured ~15% slower overall).
                (A power-series product (I - A)(I + A^2)(I + A^4)... is exact in theory but its terms grow like
                binomial coefficients on real activations and cancel catastrophically in fp32.)
 It stores inv, attn and the per-token vectors gc, beta, 1/|q|, 1/|k|.
@@ -35,8 +37,9 @@ Precision: kernel 1 is entirely fp32 (IEEE): k k^T, q k^T and the inverse. With 
 and 3 take fp16 inputs and accumulate in fp32 (the T4 has fp16 tensor cores but no fp32/tf32 ones), and the scratch
 tensors are fp16; the state S itself always stays fp32.
 
-Registers: kernel 1 streams q and k through in BK-column slices (one pass for the norms, one per 16x16 Gram block),
-so it never holds whole 32x128 tiles; holding them made it spill heavily on sm_75. Kernel 3 is software-pipelined
+Registers: kernel 1 streams q and k through in BK-column slices (one pass for the norms, one for the Gram matrices
+k k^T and q k^T), so it never holds whole 32x128 tiles; holding them made it spill heavily on sm_75. Kernel 3 is
+software-pipelined
 (num_stages=2): the next chunk's w, u and kd are loaded while the current state update runs.
 
 Addressing: per-program bases are int64 scalars, per-element tile offsets are int32 (fewer registers).
@@ -66,110 +69,83 @@ def _mm(a, b, LOWP: tl.constexpr):
 
 
 @triton.jit
-def _gram(xb, yb, tx, ty, mx, my, rx, ry, D: tl.constexpr, BK: tl.constexpr, C: tl.constexpr):
-    """(x * rx) (y * ry)^T over the D head dims for two 16-row token blocks, fp32."""
-    dk = tl.arange(0, BK)
-    acc = tl.zeros([16, 16], dtype=tl.float32)
-    for c in range(0, D, BK):
-        xs = tl.load(xb + c + (tx * C)[:, None] + dk[None, :], mask=mx[:, None], other=0.0).to(tl.float32)
-        ys = tl.load(yb + c + (ty * C)[:, None] + dk[None, :], mask=my[:, None], other=0.0).to(tl.float32)
-        acc += tl.dot(xs * rx[:, None], tl.trans(ys * ry[:, None]), input_precision="ieee")
-    return acc
-
-
-@triton.jit
-def _sqnorm(xb, t, m, D: tl.constexpr, BK: tl.constexpr, C: tl.constexpr):
-    dk = tl.arange(0, BK)
-    acc = tl.zeros([16], dtype=tl.float32)
-    for c in range(0, D, BK):
-        xs = tl.load(xb + c + (t * C)[:, None] + dk[None, :], mask=m[:, None], other=0.0).to(tl.float32)
-        acc += tl.sum(xs * xs, axis=1)
-    return acc
-
-
-@triton.jit
 def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn_ptr, vec_ptr,
                     T, NT, scale, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
-    """Per chunk, on its two 16-token halves (0 = first, 1 = second): only the lower blocks are non-zero."""
     i = tl.program_id(0)
     bh = tl.program_id(1)
     bi = bh // H
     h = bh % H
     C: tl.constexpr = 3 * H * D
-    r = tl.arange(0, 16)
-    t0 = i * BT + r
-    t1 = t0 + 16
-    m0 = t0 < T
-    m1 = t1 < T
+    r = tl.arange(0, BT)
+    dk = tl.arange(0, BK)
+    t = i * BT + r
+    tm = t < T
+    m2 = tm[:, None]
+
     qb = qkv_ptr + bi.to(tl.int64) * T * C + h * D
     kb = qb + H * D
+    tile = (t * C)[:, None] + dk[None, :]
+    sq_q = tl.zeros([BT], dtype=tl.float32)
+    sq_k = tl.zeros([BT], dtype=tl.float32)
+    for c in range(0, D, BK):                          # pass 1: squared norms
+        qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32)
+        ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32)
+        sq_q += tl.sum(qs * qs, axis=1)
+        sq_k += tl.sum(ks * ks, axis=1)
+    rq = tl.rsqrt(sq_q + 1e-6) * scale
+    rk = tl.rsqrt(sq_k + 1e-6)
+    kk = tl.zeros([BT, BT], dtype=tl.float32)
+    qk = tl.zeros([BT, BT], dtype=tl.float32)
+    for c in range(0, D, BK):                          # pass 2: Gram matrices of the normalized q, k
+        ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32) * rk[:, None]
+        qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32) * rq[:, None]
+        kk += tl.dot(ks, tl.trans(ks), input_precision="ieee")
+        qk += tl.dot(qs, tl.trans(ks), input_precision="ieee")
 
-    rq0 = tl.rsqrt(_sqnorm(qb, t0, m0, D, BK, C) + 1e-6) * scale
-    rq1 = tl.rsqrt(_sqnorm(qb, t1, m1, D, BK, C) + 1e-6) * scale
-    rk0 = tl.rsqrt(_sqnorm(kb, t0, m0, D, BK, C) + 1e-6)
-    rk1 = tl.rsqrt(_sqnorm(kb, t1, m1, D, BK, C) + 1e-6)
-    kk00 = _gram(kb, kb, t0, t0, m0, m0, rk0, rk0, D, BK, C)
-    kk10 = _gram(kb, kb, t1, t0, m1, m0, rk1, rk0, D, BK, C)
-    kk11 = _gram(kb, kb, t1, t1, m1, m1, rk1, rk1, D, BK, C)
-    qk00 = _gram(qb, kb, t0, t0, m0, m0, rq0, rk0, D, BK, C)
-    qk10 = _gram(qb, kb, t1, t0, m1, m0, rq1, rk0, D, BK, C)
-    qk11 = _gram(qb, kb, t1, t1, m1, m1, rq1, rk1, D, BK, C)
-
-    nA = -tl.exp(tl.load(A_log_ptr + h))
-    dtb = tl.load(dt_bias_ptr + h)
-    ab0 = (bi * T + t0) * H + h
-    ab1 = (bi * T + t1) * H + h
-    x0 = tl.load(a_ptr + ab0, mask=m0, other=0.0).to(tl.float32) + dtb
-    x1 = tl.load(a_ptr + ab1, mask=m1, other=0.0).to(tl.float32) + dtb
-    g0 = tl.where(m0, nA * tl.where(x0 > 20.0, x0, tl.log(1.0 + tl.exp(x0))), 0.0)
-    g1 = tl.where(m1, nA * tl.where(x1 > 20.0, x1, tl.log(1.0 + tl.exp(x1))), 0.0)
-    beta0 = tl.where(m0, 1.0 / (1.0 + tl.exp(-tl.load(b_ptr + ab0, mask=m0, other=0.0).to(tl.float32))), 0.0)
-    beta1 = tl.where(m1, 1.0 / (1.0 + tl.exp(-tl.load(b_ptr + ab1, mask=m1, other=0.0).to(tl.float32))), 0.0)
-    gc0 = tl.cumsum(g0, axis=0)
-    gc1 = tl.cumsum(g1, axis=0) + tl.sum(g0, axis=0)
+    ab = (bi * T + t) * H + h
+    x = tl.load(a_ptr + ab, mask=tm, other=0.0).to(tl.float32) + tl.load(dt_bias_ptr + h)
+    softplus = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))
+    g = tl.where(tm, -tl.exp(tl.load(A_log_ptr + h)) * softplus, 0.0)
+    beta = tl.where(tm, 1.0 / (1.0 + tl.exp(-tl.load(b_ptr + ab, mask=tm, other=0.0).to(tl.float32))), 0.0)
+    gc = tl.cumsum(g, axis=0)
 
     lower = r[:, None] >= r[None, :]
     strict = r[:, None] > r[None, :]
-    d00 = tl.exp(tl.where(lower, gc0[:, None] - gc0[None, :], float("-inf")))
-    d11 = tl.exp(tl.where(lower, gc1[:, None] - gc1[None, :], float("-inf")))
-    d10 = tl.exp(gc1[:, None] - gc0[None, :])                       # every key of half 0 precedes half 1
-    A00 = tl.where(strict, kk00 * beta0[:, None] * d00, 0.0)
-    A11 = tl.where(strict, kk11 * beta1[:, None] * d11, 0.0)
-    A10 = kk10 * beta1[:, None] * d10
-
-    # (I + A)^-1 for A = [[A00, 0], [A10, A11]] with A00, A11 strictly lower triangular:
-    # diagonal blocks by 15 steps of inv = I - A inv (after step n, rows <= n are exact: forward substitution);
-    # the two independent chains run interleaved. Lower-left block: -inv11 A10 inv00.
-    eye = (r[:, None] == r[None, :]).to(tl.float32)
-    inv00 = eye
-    inv11 = eye
-    for _ in range(15):
-        inv00 = eye - tl.dot(A00, inv00, input_precision="ieee")
-        inv11 = eye - tl.dot(A11, inv11, input_precision="ieee")
-    inv10 = -tl.dot(inv11, tl.dot(A10, inv00, input_precision="ieee"), input_precision="ieee")
+    decay = tl.exp(tl.where(lower, gc[:, None] - gc[None, :], float("-inf")))
+    A = tl.where(strict, kk * beta[:, None] * decay, 0.0)
+    attn = qk * decay
 
     cb = bh.to(tl.int64) * NT + i
     sq = r[:, None] * BT + r[None, :]
-    ib = inv_ptr + cb * BT * BT
-    tl.store(ib + sq, inv00)
-    tl.store(ib + 16 + sq, tl.zeros([16, 16], dtype=tl.float32))
-    tl.store(ib + 16 * BT + sq, inv10)
-    tl.store(ib + 16 * BT + 16 + sq, inv11)
-    AT = attn_ptr.dtype.element_ty
-    atb = attn_ptr + cb * BT * BT
-    tl.store(atb + sq, (qk00 * d00).to(AT))
-    tl.store(atb + 16 + sq, tl.zeros([16, 16], dtype=AT))
-    tl.store(atb + 16 * BT + sq, (qk10 * d10).to(AT))
-    tl.store(atb + 16 * BT + 16 + sq, (qk11 * d11).to(AT))
+    tl.store(attn_ptr + cb * BT * BT + sq, attn.to(attn_ptr.dtype.element_ty))
     vb = vec_ptr + cb * 4 * BT
-    tl.store(vb + r, gc0)
-    tl.store(vb + 16 + r, gc1)
-    tl.store(vb + BT + r, beta0)
-    tl.store(vb + BT + 16 + r, beta1)
-    tl.store(vb + 2 * BT + r, rq0)
-    tl.store(vb + 2 * BT + 16 + r, rq1)
-    tl.store(vb + 3 * BT + r, rk0)
-    tl.store(vb + 3 * BT + 16 + r, rk1)
+    tl.store(vb + r, gc)
+    tl.store(vb + BT + r, beta)
+    tl.store(vb + 2 * BT + r, rq)
+    tl.store(vb + 3 * BT + r, rk)
+
+    # (I + A)^-1 on 16x16 blocks. A goes through the (cache-hot) inv buffer, which is how its three non-zero 16x16
+    # blocks A = [[A00, 0], [A10, A11]] are read back as separate tiles.
+    ib = inv_ptr + cb * BT * BT
+    tl.store(ib + sq, A)
+    tl.debug_barrier()
+    s16 = tl.arange(0, 16)
+    q16 = s16[:, None] * BT + s16[None, :]
+    A00 = tl.load(ib + q16)
+    A10 = tl.load(ib + 16 * BT + q16)
+    A11 = tl.load(ib + 16 * BT + 16 + q16)
+    eye = (s16[:, None] == s16[None, :]).to(tl.float32)
+    inv00 = eye
+    inv11 = eye
+    for _ in range(15):                                # after step n, local rows <= n are final
+        inv00 = eye - tl.dot(A00, inv00, input_precision="ieee")
+        inv11 = eye - tl.dot(A11, inv11, input_precision="ieee")
+    inv10 = -tl.dot(inv11, tl.dot(A10, inv00, input_precision="ieee"), input_precision="ieee")
+    tl.debug_barrier()
+    tl.store(ib + q16, inv00)
+    tl.store(ib + 16 + q16, tl.zeros([16, 16], dtype=tl.float32))
+    tl.store(ib + 16 * BT + q16, inv10)
+    tl.store(ib + 16 * BT + 16 + q16, inv11)
 
 
 @triton.jit
