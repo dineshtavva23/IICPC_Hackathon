@@ -55,3 +55,21 @@ End to end (top-1 1.0000 over 1712 positions, 0 mismatches, KL 4.9e-4):
 
 Bounds to aim at: a decode step must read all weights once (about 1.5 GB in fp16, about 5 ms at the T4's ~300 GB/s),
 and gdn_prefill alone is about 18 x 6.4 ms = 115 ms of the b1_t4096 prefill.
+
+## Split scan + fused backbone elementwise (T4, 2026-12-13)
+
+gdn_prefill as four kernels (A, uw, sequential state pass h, parallel output pass o); backbone residual add + RMSNorm
+and silu(gate)*up as Triton kernels.
+
+| kernel / scenario | baseline | ours | speedup |
+|---|---|---|---|
+| gdn_prefill 1x4096 | 21.97 ms | 6.73 ms | 3.26x |
+| gdn_prefill 4x2048 | 35.71 ms | 14.00 ms | 2.55x |
+| gdn_prefill 1x16384 | 106.14 ms | 26.14 ms | 4.06x |
+| e2e prefill_b1_t4096 | 2416.44 ms | 394.56 ms | 6.13x |
+| e2e prefill_b8_t512 | 2138.72 ms | 347.74 ms | 6.14x |
+| e2e decode_b1_ctx512 | 51.77 ms | 8.32 ms | 6.22x |
+| e2e decode_b32_ctx256 | 93.27 ms | 17.12 ms | 5.47x |
+
+e2e correctness: top-1 1.0000 over 1712 positions, KL 4.85e-4. Output slice 32 instead of 64 measured ~0.4 ms
+faster at 1x4096 in tools/bench_prefill.py.
