@@ -33,6 +33,8 @@ import triton.language as tl
 BT = 32      # chunk length; the algorithm is exact for any chunk length (the blockwise inverse assumes BT = 32)
 LOWP = True  # fp16-input / fp32-accumulate matmuls outside the inverse
 BV = 32      # value-dimension slice per scan program
+PREP_WARPS = 4
+SCAN_WARPS = 4
 
 
 @triton.jit
@@ -160,7 +162,7 @@ def _chunk_scan_kernel(u_ptr, w_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr, o_ptr, S_
     tl.store(sb + (DH + dh)[:, None] * D + dv[None, :], S1)
 
 
-def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP):
+def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, warps=PREP_WARPS, info=None):
     B, T, C = qkv.shape
     H = A_log.numel()
     D = C // (3 * H)
@@ -173,19 +175,23 @@ def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP):
     kd = torch.empty_like(u)
     attn = torch.empty(B * H, NT, BT, BT, **sd)
     cd = torch.empty(B * H, NT, **f32)
-    _chunk_prep_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, u, w, qd, kd, attn, cd, T, NT, D ** -0.5,
-                                     H=H, D=D, BT=BT, LOWP=lowp, num_warps=4, num_stages=1)
+    k = _chunk_prep_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, u, w, qd, kd, attn, cd, T, NT, D ** -0.5,
+                                         H=H, D=D, BT=BT, LOWP=lowp, num_warps=warps, num_stages=1)
+    if info is not None:
+        info["prep"] = (k.n_regs, k.n_spills, k.metadata.shared)
     return u, w, qd, kd, attn, cd
 
 
-def _scan(qkv, H, parts, lowp=LOWP, bv=BV):
+def _scan(qkv, H, parts, lowp=LOWP, bv=BV, warps=SCAN_WARPS, info=None):
     B, T, C = qkv.shape
     D = C // (3 * H)
     NT = triton.cdiv(T, BT)
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
     state = torch.empty(B, H, D, D, dtype=torch.float32, device=qkv.device)
-    _chunk_scan_kernel[(D // bv, B * H)](*parts, o, state, T, NT,
-                                         H=H, D=D, BT=BT, BV=bv, LOWP=lowp, num_warps=4, num_stages=1)
+    k = _chunk_scan_kernel[(D // bv, B * H)](*parts, o, state, T, NT,
+                                             H=H, D=D, BT=BT, BV=bv, LOWP=lowp, num_warps=warps, num_stages=1)
+    if info is not None:
+        info["scan"] = (k.n_regs, k.n_spills, k.metadata.shared)
     return o, state
 
 
@@ -193,13 +199,14 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
     return _scan(qkv, A_log.numel(), _prep(qkv, a, b, A_log, dt_bias))
 
 
-def run(qkv, a, b, A_log, dt_bias, lowp=LOWP, bv=BV):
+def run(qkv, a, b, A_log, dt_bias, lowp=LOWP, bv=BV, pw=PREP_WARPS, sw=SCAN_WARPS, info=None):
     """gdn_prefill with explicit settings, for tools/bench_prefill.py."""
-    return _scan(qkv, A_log.numel(), _prep(qkv, a, b, A_log, dt_bias, lowp), lowp, bv)
+    parts = _prep(qkv, a, b, A_log, dt_bias, lowp, pw, info)
+    return _scan(qkv, A_log.numel(), parts, lowp, bv, sw, info)
 
 
-def profile_parts(qkv, a, b, A_log, dt_bias, timer, lowp=LOWP, bv=BV):
+def profile_parts(qkv, a, b, A_log, dt_bias, timer, lowp=LOWP, bv=BV, pw=PREP_WARPS, sw=SCAN_WARPS):
     """Per-kernel times, for tools/bench_prefill.py."""
-    parts = _prep(qkv, a, b, A_log, dt_bias, lowp)
-    return {"prep": timer(lambda: _prep(qkv, a, b, A_log, dt_bias, lowp)),
-            "scan": timer(lambda: _scan(qkv, A_log.numel(), parts, lowp, bv))}
+    parts = _prep(qkv, a, b, A_log, dt_bias, lowp, pw)
+    return {"prep": timer(lambda: _prep(qkv, a, b, A_log, dt_bias, lowp, pw)),
+            "scan": timer(lambda: _scan(qkv, A_log.numel(), parts, lowp, bv, sw))}
