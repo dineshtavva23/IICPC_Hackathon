@@ -39,17 +39,18 @@ for B, T in [(1, 4096), (4, 2048), (1, 16384)]:
     o_ref, S_ref = reference.gdn_prefill(qkv, a, b, A_log, dt_bias)
     print(f"B={B} T={T}  (reference {ms(lambda: reference.gdn_prefill(qkv, a, b, A_log, dt_bias), 3):.2f} ms)")
     args = (qkv, a, b, A_log, dt_bias)
-    for lowp, bv, aw, uw, sw in [(0, 16, 4, 4, 8), (1, 16, 4, 4, 8), (1, 16, 8, 4, 8), (1, 16, 2, 4, 8),
-                                 (1, 32, 4, 4, 8), (1, 16, 4, 2, 8)]:
-        cfg = dict(lowp=bool(lowp), bv=bv, aw=aw, uw=uw, sw=sw)
+    for lowp, bv, sw, bvo, ow in [(0, 16, 8, 64, 4), (1, 16, 8, 64, 4), (1, 32, 8, 64, 4), (1, 16, 4, 64, 4),
+                                  (1, 32, 4, 64, 4), (1, 16, 8, 32, 4), (1, 16, 8, 128, 8)]:
+        aw, uw = 4, 4
+        cfg = dict(lowp=bool(lowp), bv=bv, aw=aw, uw=uw, sw=sw, bvo=bvo, ow=ow)
         try:
             info = {}
             o, S = gp.run(*args, info=info, **cfg)
             eo, es = err(o, o_ref), err(S, S_ref)
             t = gp.profile_parts(*args, ms, **cfg)
             tot = ms(lambda: gp.run(*args, **cfg))
-            print(f"  lowp={lowp} bv={bv:2d} warps={aw}/{uw}/{sw}: total {tot:7.3f}  prep {t['prep']:6.3f}  "
+            print(f"  lowp={lowp} bv={bv:2d}/{bvo} warps={sw}/{ow}: total {tot:7.3f}  prep {t['prep']:6.3f}  "
                   f"scan {t['scan']:6.3f} ms | o {eo[0]:.1e}/{eo[1]:.1e} S {es[0]:.1e}/{es[1]:.1e}"
                   + ("" if B > 1 else f" | regs,spills {info}"))
         except Exception as ex:  # e.g. out of shared memory for one setting
-            print(f"  lowp={lowp} bv={bv:2d} warps={aw}/{uw}/{sw}: {type(ex).__name__}: {str(ex)[:100]}")
+            print(f"  lowp={lowp} bv={bv:2d}/{bvo} warps={sw}/{ow}: {type(ex).__name__}: {str(ex)[:100]}")

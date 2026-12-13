@@ -1,4 +1,4 @@
-"""Gated DeltaNet prefill: the chunkwise (WY / UT-transform) algorithm in three Triton kernels.
+"""Gated DeltaNet prefill: the chunkwise (WY / UT-transform) algorithm in four Triton kernels.
 
 The sequence is cut into chunks of BT = 32 tokens (the tail is zero-padded: k = v = q = 0, g = 0, beta = 0, which
 contributes nothing, exactly like the reference).
@@ -20,10 +20,14 @@ Kernel 2, _chunk_uw (parallel over chunks, heads and 64-wide halves of the head 
     u = inv (beta v),   w = inv (beta k e^gc),   qd = q e^gc,   kd = k e^(gc_last - gc)
 Splitting this out of kernel 1 keeps each kernel's live tiles small enough to avoid register spills.
 
-Kernel 3, _chunk_scan (parallel over heads and BV-wide slices of the value dimension, sequential over chunks): keeps
-its [128, BV] slice of the state S in registers for the whole sequence and per chunk does
-    vn = u - w S,   o = qd S + attn vn,   S = e^(gc_last) S + kd^T vn
-writing o in bf16 and the final S in fp32.
+Kernel 3, _chunk_h (parallel over heads and BV-wide slices of the value dimension, sequential over chunks): keeps
+its [128, BV] slice of the state S in registers for the whole sequence and per chunk stores the chunk's starting
+state h_i, then does
+    vn = u - w S,   S = e^(gc_last) S + kd^T vn
+and finally writes S in fp32. Only the recurrence is inside the sequential loop.
+
+Kernel 4, _chunk_o (parallel over chunks, heads and value slices): o = qd h_i + attn vn, written in the input dtype.
+(Splitting the state pass from the output pass follows flash-linear-attention's chunk_fwd_h / chunk_fwd_o.)
 
 Precision: kernel 1 is entirely fp32 (IEEE): k k^T, q k^T and the inverse. With LOWP=True the matmuls of kernels 2
 and 3 take fp16 inputs and accumulate in fp32 (the T4 has fp16 tensor cores but no fp32/tf32 ones), and the scratch
@@ -44,7 +48,9 @@ BK = 32         # column slice width for the Gram matrices in kernel 1
 BV = 16         # value-dimension slice per scan program
 A_WARPS = 4
 UW_WARPS = 4
-SCAN_WARPS = 8
+SCAN_WARPS = 8   # h kernel
+BVO = 64
+O_WARPS = 4
 
 
 @triton.jit
@@ -163,44 +169,69 @@ def _chunk_uw_kernel(qkv_ptr, inv_ptr, vec_ptr, u_ptr, w_ptr, qd_ptr, kd_ptr, cd
 
 
 @triton.jit
-def _chunk_scan_kernel(u_ptr, w_ptr, qd_ptr, kd_ptr, attn_ptr, cd_ptr, o_ptr, S_ptr, T, NT,
-                       H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr,
-                       LOWP: tl.constexpr):
+def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, NT,
+                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, LOWP: tl.constexpr):
+    """Sequential over chunks: stores each chunk's starting state h_i and vn_i = u_i - w_i h_i, then advances
+    S = e^(gc_last) S + kd^T vn. Only what the recurrence needs is inside the loop; o is computed afterwards."""
     pid_v = tl.program_id(0)
     bh = tl.program_id(1)
-    bi = bh // H
-    h = bh % H
     DH: tl.constexpr = D // 2
     r = tl.arange(0, BT)
     dh = tl.arange(0, DH)
     dv = pid_v * BV + tl.arange(0, BV)
     tk = r[:, None] * D + dh[None, :]                  # int32 tile offsets, loop invariant
     tv = r[:, None] * D + dv[None, :]
-    ta = r[:, None] * BT + r[None, :]
+    th = dh[:, None] * D + dv[None, :]
     hb = bh.to(tl.int64) * NT
-    ob = o_ptr + (bi.to(tl.int64) * T * H + h) * D
+    HT = h_ptr.dtype.element_ty
     S0 = tl.zeros([DH, BV], dtype=tl.float32)          # state rows (key dims) 0..63
     S1 = tl.zeros([DH, BV], dtype=tl.float32)          # state rows 64..127
     for i in range(NT):
         cb = (hb + i) * BT * D
+        hc = (hb + i) * D * D
+        tl.store(h_ptr + hc + th, S0.to(HT))
+        tl.store(h_ptr + hc + DH * D + th, S1.to(HT))
         w0 = tl.load(w_ptr + cb + tk)
         w1 = tl.load(w_ptr + cb + DH + tk)
         u = tl.load(u_ptr + cb + tv).to(tl.float32)
         vn = u - _mm(w0, S0, LOWP) - _mm(w1, S1, LOWP)
-        qd0 = tl.load(qd_ptr + cb + tk)
-        qd1 = tl.load(qd_ptr + cb + DH + tk)
-        at = tl.load(attn_ptr + (hb + i) * BT * BT + ta)
-        o = _mm(qd0, S0, LOWP) + _mm(qd1, S1, LOWP) + _mm(at, vn, LOWP)
+        tl.store(vn_ptr + cb + tv, vn.to(HT))
         kd0 = tl.load(kd_ptr + cb + tk)
         kd1 = tl.load(kd_ptr + cb + DH + tk)
         cd = tl.load(cd_ptr + hb + i)
         S0 = S0 * cd + _mm(tl.trans(kd0), vn, LOWP)
         S1 = S1 * cd + _mm(tl.trans(kd1), vn, LOWP)
-        t = i * BT + r
-        tl.store(ob + (t * H * D)[:, None] + dv[None, :], o.to(o_ptr.dtype.element_ty), mask=(t < T)[:, None])
     sb = S_ptr + bh.to(tl.int64) * D * D
     tl.store(sb + dh[:, None] * D + dv[None, :], S0)
     tl.store(sb + (DH + dh)[:, None] * D + dv[None, :], S1)
+
+
+@triton.jit
+def _chunk_o_kernel(qd_ptr, attn_ptr, h_ptr, vn_ptr, o_ptr, T, NT,
+                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, LOWP: tl.constexpr):
+    """Parallel over chunks: o_i = qd_i h_i + attn_i vn_i."""
+    i = tl.program_id(0)
+    bh = tl.program_id(1)
+    pid_v = tl.program_id(2)
+    bi = bh // H
+    h = bh % H
+    DH: tl.constexpr = D // 2
+    r = tl.arange(0, BT)
+    dh = tl.arange(0, DH)
+    dv = pid_v * BV + tl.arange(0, BV)
+    cbi = bh.to(tl.int64) * NT + i
+    cb = cbi * BT * D
+    hc = cbi * D * D
+    qd0 = tl.load(qd_ptr + cb + r[:, None] * D + dh[None, :])
+    qd1 = tl.load(qd_ptr + cb + DH + r[:, None] * D + dh[None, :])
+    h0 = tl.load(h_ptr + hc + dh[:, None] * D + dv[None, :])
+    h1 = tl.load(h_ptr + hc + DH * D + dh[:, None] * D + dv[None, :])
+    at = tl.load(attn_ptr + cbi * BT * BT + r[:, None] * BT + r[None, :])
+    vn = tl.load(vn_ptr + cb + r[:, None] * D + dv[None, :])
+    o = _mm(qd0, h0, LOWP) + _mm(qd1, h1, LOWP) + _mm(at, vn, LOWP)
+    t = i * BT + r
+    ob = o_ptr + (bi.to(tl.int64) * T * H + h) * D
+    tl.store(ob + (t * H * D)[:, None] + dv[None, :], o.to(o_ptr.dtype.element_ty), mask=(t < T)[:, None])
 
 
 def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=None):
@@ -229,16 +260,22 @@ def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=No
     return u, w, qd, kd, attn, cd
 
 
-def _scan(qkv, H, parts, lowp=LOWP, bv=BV, sw=SCAN_WARPS, info=None):
+def _scan(qkv, H, parts, lowp=LOWP, bv=BV, sw=SCAN_WARPS, info=None, bvo=BVO, ow=O_WARPS):
     B, T, C = qkv.shape
     D = C // (3 * H)
     NT = triton.cdiv(T, BT)
-    o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
+    u, w, qd, kd, attn, cd = parts
+    hst = torch.empty(B * H, NT, D, D, dtype=u.dtype, device=qkv.device)      # state at the start of each chunk
+    vn = torch.empty_like(u)
     state = torch.empty(B, H, D, D, dtype=torch.float32, device=qkv.device)
-    k = _chunk_scan_kernel[(D // bv, B * H)](*parts, o, state, T, NT,
-                                             H=H, D=D, BT=BT, BV=bv, LOWP=lowp, num_warps=sw, num_stages=1)
+    k1 = _chunk_h_kernel[(D // bv, B * H)](u, w, kd, cd, hst, vn, state, NT,
+                                           H=H, D=D, BT=BT, BV=bv, LOWP=lowp, num_warps=sw, num_stages=1)
+    o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
+    k2 = _chunk_o_kernel[(NT, B * H, D // bvo)](qd, attn, hst, vn, o, T, NT,
+                                                H=H, D=D, BT=BT, BV=bvo, LOWP=lowp, num_warps=ow, num_stages=1)
     if info is not None:
-        info["scan"] = (k.n_regs, k.n_spills)
+        info["h"] = (k1.n_regs, k1.n_spills)
+        info["o"] = (k2.n_regs, k2.n_spills)
     return o, state
 
 
@@ -246,14 +283,16 @@ def gdn_prefill(qkv, a, b, A_log, dt_bias):
     return _scan(qkv, A_log.numel(), _prep(qkv, a, b, A_log, dt_bias))
 
 
-def run(qkv, a, b, A_log, dt_bias, lowp=LOWP, bv=BV, aw=A_WARPS, uw=UW_WARPS, sw=SCAN_WARPS, info=None):
+def run(qkv, a, b, A_log, dt_bias, lowp=LOWP, bv=BV, aw=A_WARPS, uw=UW_WARPS, sw=SCAN_WARPS, info=None, bvo=BVO,
+        ow=O_WARPS):
     """gdn_prefill with explicit settings, for tools/bench_prefill.py."""
     parts = _prep(qkv, a, b, A_log, dt_bias, lowp, aw, uw, info)
-    return _scan(qkv, A_log.numel(), parts, lowp, bv, sw, info)
+    return _scan(qkv, A_log.numel(), parts, lowp, bv, sw, info, bvo, ow)
 
 
-def profile_parts(qkv, a, b, A_log, dt_bias, timer, lowp=LOWP, bv=BV, aw=A_WARPS, uw=UW_WARPS, sw=SCAN_WARPS):
+def profile_parts(qkv, a, b, A_log, dt_bias, timer, lowp=LOWP, bv=BV, aw=A_WARPS, uw=UW_WARPS, sw=SCAN_WARPS,
+                  bvo=BVO, ow=O_WARPS):
     """Per-stage times, for tools/bench_prefill.py."""
     parts = _prep(qkv, a, b, A_log, dt_bias, lowp, aw, uw)
     return {"prep": timer(lambda: _prep(qkv, a, b, A_log, dt_bias, lowp, aw, uw)),
-            "scan": timer(lambda: _scan(qkv, A_log.numel(), parts, lowp, bv, sw))}
+            "scan": timer(lambda: _scan(qkv, A_log.numel(), parts, lowp, bv, sw, None, bvo, ow))}
