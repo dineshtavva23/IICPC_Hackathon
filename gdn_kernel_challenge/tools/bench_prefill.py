@@ -1,12 +1,13 @@
-"""Time the two gdn_prefill kernels separately (run from gdn_kernel_challenge/)."""
+"""Time the two gdn_prefill kernels separately, per setting, with an error check (run from gdn_kernel_challenge/)."""
 import os
 import sys
 
 import torch
-import triton
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "my_submission"))
+from gdnbench import reference  # noqa: E402
 from gdn_opt import gdn_prefill as gp  # noqa: E402
 
 H, D = 16, 128
@@ -24,11 +25,28 @@ def ms(fn, n=20):
     return s.elapsed_time(e) / n
 
 
+def err(x, ref):
+    x, ref = x.double(), ref.double()
+    return (x - ref).norm().item() / ref.norm().item(), (x - ref).abs().max().item() / ref.abs().max().item()
+
+
 for B, T in [(1, 4096), (4, 2048), (1, 16384)]:
+    torch.manual_seed(0)
     qkv = torch.randn(B, T, 3 * H * D, device="cuda", dtype=torch.bfloat16)
     a = torch.randn(B, T, H, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(B, T, H, device="cuda", dtype=torch.bfloat16)
     A_log, dt_bias = torch.randn(H, device="cuda"), torch.randn(H, device="cuda")
-    print(f"B={B} T={T}: total {ms(lambda: gp.gdn_prefill(qkv, a, b, A_log, dt_bias)):.3f} ms")
-    for name, t in gp.profile_parts(qkv, a, b, A_log, dt_bias, ms).items():
-        print(f"    {name:6s} {t:.3f} ms")
+    o_ref, S_ref = reference.gdn_prefill(qkv, a, b, A_log, dt_bias)
+    print(f"B={B} T={T}  (reference {ms(lambda: reference.gdn_prefill(qkv, a, b, A_log, dt_bias), 3):.2f} ms)")
+    for lowp in (False, True):
+        for bv in (16, 32, 64):
+            args = (qkv, a, b, A_log, dt_bias)
+            try:
+                o, S = gp.run(*args, lowp=lowp, bv=bv)
+                eo, es = err(o, o_ref), err(S, S_ref)
+                t = gp.profile_parts(*args, ms, lowp=lowp, bv=bv)
+                tot = ms(lambda: gp.run(*args, lowp=lowp, bv=bv))
+                print(f"  lowp={int(lowp)} bv={bv:3d}: total {tot:7.3f}  prep {t['prep']:7.3f}  scan {t['scan']:7.3f} ms"
+                      f" | o {eo[0]:.1e}/{eo[1]:.1e}  S {es[0]:.1e}/{es[1]:.1e}")
+            except Exception as ex:  # e.g. out of shared memory for one setting
+                print(f"  lowp={int(lowp)} bv={bv:3d}: {type(ex).__name__}: {str(ex)[:100]}")

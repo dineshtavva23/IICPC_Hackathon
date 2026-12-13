@@ -72,7 +72,7 @@ for B, T in [(1, 1), (1, 32), (2, 37), (1, 200)]:
     attn = torch.empty(B * H, NT, BT, BT, **f32)
     cd = torch.empty(B * H, NT, **f32)
     gp._chunk_prep_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, u, w, qd, kd, attn, cd, T, NT, D ** -0.5,
-                                        H=H, D=D, BT=BT, num_warps=4, num_stages=1)
+                                        H=H, D=D, BT=BT, LOWP=False, num_warps=4, num_stages=1)
     torch.cuda.synchronize()
     got = dict(u=u.view(B * H, NT, BT, D), w=w.view(B * H, NT, BT, D), qd=qd.view(B * H, NT, BT, D),
                kd=kd.view(B * H, NT, BT, D), attn=attn, cd=cd)
@@ -84,7 +84,8 @@ for B, T in [(1, 1), (1, 32), (2, 37), (1, 200)]:
     S = torch.empty(B, H, D, D, **f32)
     r32 = {n: t.float().contiguous() for n, t in ref.items()}
     gp._chunk_scan_kernel[(D // 32, B * H)](r32["u"], r32["w"], r32["qd"], r32["kd"], r32["attn"], r32["cd"], o, S,
-                                           T, NT, H=H, D=D, BT=BT, BV=32, num_warps=4, num_stages=1)
+                                           T, NT, H=H, D=D, BT=BT, BV=32, LOWP=False, num_warps=4,
+                                           num_stages=1)
     o_ref, S_ref = reference.gdn_prefill(qkv, a, b, A_log, dt_bias)
     print(f"  scan o     {err(o, o_ref)}")
     print(f"  scan S     {err(S, S_ref)}")
