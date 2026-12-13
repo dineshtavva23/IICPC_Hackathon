@@ -30,3 +30,28 @@ Top-1 agreement on the dev set was 100% over 1712 positions.
 - **Most prefill time is outside the five GDN kernels.** At prefill_b1_t4096, the 18 layers' gdn_prefill, conv1d_prefill and gated_rmsnorm add up to only about 0.67 s of the 2.45 s. The rest is projections, MLPs, attention, norms and the LM head, which is backbone (part 2) territory. `profile_slots.py` will show the exact split.
 - **conv1d_prefill is very slow for what it does.** It takes 11.8 ms for a 4-tap filter over 50 MB of activations, so a simple fused kernel should be far faster.
 - **Decode at B = 1 (45 ms per step) is launch-bound.** CUDA graphs are the obvious first step.
+
+## Our submission on the T4 (2026-12-13, commit 2c1577f, `evaluate.py my_submission --quick`)
+
+Kernels (all correct):
+
+| kernel | speedup per shape |
+|---|---|
+| conv1d_prefill | 27.3x / 27.5x / 27.7x |
+| conv1d_decode | 4.3x / 4.6x / 7.7x |
+| gdn_prefill | 3.5x / 2.7x / 3.7x |
+| gdn_decode | 6.3x / 4.7x / 4.5x |
+| gated_rmsnorm | 6.9x / 6.5x / 11.1x / 11.2x |
+
+End to end (top-1 1.0000 over 1712 positions, 0 mismatches, KL 4.9e-4):
+
+| scenario | baseline | ours | speedup |
+|---|---|---|---|
+| prefill_b1_t4096 | 2368 ms | 423 ms | 5.59x |
+| prefill_b8_t512 | 2101 ms | 371 ms | 5.65x |
+| decode_b1_ctx512 | 41.7 ms | 9.36 ms | 4.45x |
+| decode_b32_ctx256 | 92.2 ms | 18.6 ms | 4.94x |
+| **geometric mean** | | | **5.13x** |
+
+Bounds to aim at: a decode step must read all weights once (about 1.5 GB in fp16, about 5 ms at the T4's ~300 GB/s),
+and gdn_prefill alone is about 18 x 6.4 ms = 115 ms of the b1_t4096 prefill.
