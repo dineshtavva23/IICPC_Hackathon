@@ -61,7 +61,7 @@ def quantize(w):
 
 
 # (BN, BK, warps, stages); tools/bench_w8.py sweeps them
-GEMV_CFG = (128, 128, 4, 1)
+GEMV_CFG = (256, 64, 4, 1)
 MM_CFG = (64, 64, 4, 2)
 
 
