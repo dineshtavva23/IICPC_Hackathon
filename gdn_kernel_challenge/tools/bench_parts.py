@@ -12,6 +12,10 @@ sys.path.insert(0, os.path.join(HERE, "..", "my_submission"))
 from gdn_opt import gdn_prefill as gp  # noqa: E402
 
 H, D = 16, 128
+gp.BT = int(os.environ.get("GDN_BT", gp.BT))                     # e.g. GDN_BT=64 python tools/bench_parts.py
+for _k in ("A_WARPS", "UW_WARPS", "SCAN_WARPS", "O_WARPS", "BV", "BVO"):
+    if os.environ.get("GDN_" + _k):
+        setattr(gp, _k, int(os.environ["GDN_" + _k]))
 
 
 def ms(fn, n=20):
@@ -63,3 +67,7 @@ for B, T in [(1, 4096), (8, 512)]:
         except Exception as ex:  # noqa: BLE001
             print(f"  h with num_stages={st_}: {type(ex).__name__}: {str(ex)[:80]}")
     print(f"  A {t_a:6.3f}  prep (A+uw) {t_prep:6.3f}  scan (h+o) {t_scan:6.3f}  |  h {t_h:6.3f}  o {t_o:6.3f} ms")
+    info = {}
+    gp.run(qkv, a, b, A_log, dt_bias, info=info, aw=gp.A_WARPS, uw=gp.UW_WARPS, sw=gp.SCAN_WARPS, bv=gp.BV,
+           bvo=gp.BVO, ow=gp.O_WARPS)
+    print("  (registers, spills): " + "  ".join(f"{k} {v}" for k, v in info.items()))
