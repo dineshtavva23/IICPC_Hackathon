@@ -49,12 +49,13 @@ def _gdn_decode_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, S_ptr, o_p
     tl.store(o_ptr + bh.to(tl.int64) * D + vd, o.to(o_ptr.dtype.element_ty))
 
 
-def gdn_decode(qkv, a, b, A_log, dt_bias, state):
+def gdn_decode(qkv, a, b, A_log, dt_bias, state, bv=None, warps=None):
     B = qkv.shape[0]
     H = A_log.numel()
     D = qkv.shape[1] // (3 * H)
     o = torch.empty(B, H, D, dtype=qkv.dtype, device=qkv.device)
-    BV = 16 if B * H < 256 else 32           # small batches: more programs to fill the GPU
+    BV = bv or (16 if B * H < 256 else 32)   # small batches: more programs to fill the GPU
     grid = (D // BV, B * H)
-    _gdn_decode_kernel[grid](qkv, a, b, A_log, dt_bias, state, o, D ** -0.5, H=H, D=D, BV=BV, num_warps=4)
+    _gdn_decode_kernel[grid](qkv, a, b, A_log, dt_bias, state, o, D ** -0.5, H=H, D=D, BV=BV,
+                             num_warps=warps or 4)
     return o

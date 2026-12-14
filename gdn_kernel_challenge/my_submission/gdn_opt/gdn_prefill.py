@@ -297,7 +297,9 @@ def _scan(qkv, H, parts, lowp=LOWP, bv=BV, sw=SCAN_WARPS, info=None, bvo=BVO, ow
 
 
 def gdn_prefill(qkv, a, b, A_log, dt_bias):
-    return _scan(qkv, A_log.numel(), _prep(qkv, a, b, A_log, dt_bias))
+    # module constants are read at call time (not bound as defaults) so tools/ab_prefill.py can override them
+    parts = _prep(qkv, a, b, A_log, dt_bias, LOWP, A_WARPS, UW_WARPS)
+    return _scan(qkv, A_log.numel(), parts, LOWP, BV, SCAN_WARPS, None, BVO, O_WARPS)
 
 
 def run(qkv, a, b, A_log, dt_bias, lowp=LOWP, bv=BV, aw=A_WARPS, uw=UW_WARPS, sw=SCAN_WARPS, info=None, bvo=BVO,

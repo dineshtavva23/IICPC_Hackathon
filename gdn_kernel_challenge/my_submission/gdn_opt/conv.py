@@ -5,8 +5,9 @@ contiguous dimension, so every load and store is a coalesced row segment; the K 
 overlap and are mostly served from L1/L2. The last time block also writes conv_state (the last K inputs,
 zero-padded when T < K), so the whole op is a single launch.
 
-conv1d_decode: one program per (block of BC channels, sequence): shift the state left, append x, dot with the
-weights, SiLU. Accumulation is fp32 throughout.
+conv1d_decode: one program per (block of BC channels, sequence). The state is [C, K] per sequence, so a channel's K
+taps are contiguous: the shifted window (old taps 1..K-1, then x) is read as one [BC, K] tile, dotted with the
+weights, and written back as one tile (vector accesses instead of K strided scalar ones), then SiLU. fp32 math.
 """
 import torch
 import triton
@@ -45,16 +46,19 @@ def _conv_prefill_kernel(x_ptr, w_ptr, y_ptr, state_ptr, T, C,
 def _conv_decode_kernel(x_ptr, state_ptr, w_ptr, y_ptr, C, K: tl.constexpr, BC: tl.constexpr):
     c = tl.program_id(0) * BC + tl.arange(0, BC)
     b = tl.program_id(1).to(tl.int64)
+    j = tl.arange(0, K)
     mask = c < C
-    st = state_ptr + b * C * K + c * K
-    acc = tl.zeros([BC], dtype=tl.float32)
-    for j in tl.static_range(K - 1):          # new state[j] = old state[j + 1]
-        v = tl.load(st + j + 1, mask=mask)
-        tl.store(st + j, v, mask=mask)
-        acc += v.to(tl.float32) * tl.load(w_ptr + c * K + j, mask=mask).to(tl.float32)
-    x = tl.load(x_ptr + b * C + c, mask=mask)
-    tl.store(st + K - 1, x, mask=mask)
-    acc += x.to(tl.float32) * tl.load(w_ptr + c * K + K - 1, mask=mask).to(tl.float32)
+    m2 = mask[:, None]
+    tile = c[:, None] * K + j[None, :]                 # each channel's K taps are contiguous: one vector access
+    st = state_ptr + b * C * K
+    # shifted window: new[j] = old[j + 1] for j < K - 1, new[K - 1] = x
+    new = tl.load(st + tile + 1, mask=m2 & (j[None, :] < K - 1), other=0.0)
+    x = tl.load(x_ptr + b * C + c, mask=mask, other=0.0)
+    new = tl.where(j[None, :] == K - 1, x[:, None], new)
+    w = tl.load(w_ptr + tile, mask=m2, other=0.0).to(tl.float32)
+    acc = tl.sum(new.to(tl.float32) * w, axis=1)
+    tl.debug_barrier()                                 # every old tap is read before any is overwritten
+    tl.store(st + tile, new, mask=m2)
     y = acc / (1.0 + tl.exp(-acc))
     tl.store(y_ptr + b * C + c, y.to(y_ptr.dtype.element_ty), mask=mask)
 
@@ -70,10 +74,14 @@ def conv1d_prefill(x, weight):
     return y, state
 
 
-def conv1d_decode(x, conv_state, weight):
+DEC_BC = 256
+DEC_WARPS = 2
+
+
+def conv1d_decode(x, conv_state, weight, bc=None, warps=None):
     B, C = x.shape
     K = weight.shape[1]
     y = torch.empty_like(x)
-    BC = 256
-    _conv_decode_kernel[(triton.cdiv(C, BC), B)](x, conv_state, weight, y, C, K=K, BC=BC, num_warps=2)
+    bc, warps = bc or DEC_BC, warps or DEC_WARPS
+    _conv_decode_kernel[(triton.cdiv(C, bc), B)](x, conv_state, weight, y, C, K=K, BC=bc, num_warps=warps)
     return y
