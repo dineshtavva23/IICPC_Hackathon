@@ -56,7 +56,6 @@ UW_WARPS = 4
 SCAN_WARPS = 8   # h kernel
 BVO = 32
 O_WARPS = 8      # 4 warps spill registers in the fp16 output matmuls on sm_75
-H_FUSE_O = 1     # 1: the state pass also writes o (no h_i round trip); 0: separate _chunk_o kernel
 
 
 @triton.jit
@@ -196,13 +195,14 @@ def _chunk_uw_kernel(qkv_ptr, inv_ptr, vec_ptr, u_ptr, w_ptr, qd_ptr, kd_ptr, cd
 
 
 @triton.jit
-def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, qd_ptr, attn_ptr, o_ptr, T, NT,
-                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, LOWP: tl.constexpr,
-                    FUSE_O: tl.constexpr):
-    """Sequential over chunks: vn_i = u_i - w_i S, then S = e^(gc_last) S + kd^T vn.
-    The next chunk's inputs are loaded at the top of each step, so their memory latency overlaps this step's
-    matmuls instead of stalling the dependent chain. With FUSE_O the step also writes o_i = qd_i S + attn_i vn_i
-    from the state still in registers; otherwise it stores h_i and vn_i for _chunk_o."""
+def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, NT,
+                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, LOWP: tl.constexpr):
+    """Sequential over chunks: stores each chunk's starting state h_i and vn_i = u_i - w_i h_i, then advances
+    S = e^(gc_last) S + kd^T vn. Only what the recurrence needs is inside the loop; o is computed afterwards.
+    The next chunk's w, kd, u and decay are loaded at the top of each step, so their memory latency overlaps this
+    step's matmuls instead of stalling the dependent chain (~2% overall). Computing o here as well, from the state
+    still in registers, removes the h_i round trip but measured 32-41% slower (more live tiles, and the o matmuls
+    land on the sequential critical path), so o stays a separate parallel kernel."""
     pid_v = tl.program_id(0)
     bh = tl.program_id(1)
     DH: tl.constexpr = D // 2
@@ -212,10 +212,8 @@ def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, qd_ptr, 
     tk = r[:, None] * D + dh[None, :]                  # int32 tile offsets, loop invariant
     tv = r[:, None] * D + dv[None, :]
     th = dh[:, None] * D + dv[None, :]
-    ta = r[:, None] * BT + r[None, :]
     hb = bh.to(tl.int64) * NT
     HT = h_ptr.dtype.element_ty
-    ob = o_ptr + ((bh // H).to(tl.int64) * T * H + bh % H) * D
     S0 = tl.zeros([DH, BV], dtype=tl.float32)          # state rows (key dims) 0..63
     S1 = tl.zeros([DH, BV], dtype=tl.float32)          # state rows 64..127
     cb = hb * BT * D
@@ -225,12 +223,9 @@ def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, qd_ptr, 
     kd1 = tl.load(kd_ptr + cb + DH + tk)
     u = tl.load(u_ptr + cb + tv)
     cd = tl.load(cd_ptr + hb)
-    if FUSE_O:
-        q0 = tl.load(qd_ptr + cb + tk)
-        q1 = tl.load(qd_ptr + cb + DH + tk)
-        at = tl.load(attn_ptr + hb * BT * BT + ta)
     for i in range(NT):
         cb = (hb + i) * BT * D
+        hc = (hb + i) * D * D
         nx = hb + tl.minimum(i + 1, NT - 1)            # the last step reloads its own chunk: in bounds, unused
         nb = nx * BT * D
         w0n = tl.load(w_ptr + nb + tk)
@@ -239,24 +234,10 @@ def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, qd_ptr, 
         kd1n = tl.load(kd_ptr + nb + DH + tk)
         un = tl.load(u_ptr + nb + tv)
         cdn = tl.load(cd_ptr + nx)
-        if FUSE_O:
-            q0n = tl.load(qd_ptr + nb + tk)
-            q1n = tl.load(qd_ptr + nb + DH + tk)
-            atn = tl.load(attn_ptr + nx * BT * BT + ta)
-        else:
-            hc = (hb + i) * D * D
-            tl.store(h_ptr + hc + th, S0.to(HT))
-            tl.store(h_ptr + hc + DH * D + th, S1.to(HT))
+        tl.store(h_ptr + hc + th, S0.to(HT))
+        tl.store(h_ptr + hc + DH * D + th, S1.to(HT))
         vn = u.to(tl.float32) - _mm(w0, S0, LOWP) - _mm(w1, S1, LOWP)
-        if FUSE_O:
-            o = _mm(q0, S0, LOWP) + _mm(q1, S1, LOWP) + _mm(at, vn, LOWP)
-            t = i * BT + r
-            tl.store(ob + (t * H * D)[:, None] + dv[None, :], o.to(o_ptr.dtype.element_ty), mask=(t < T)[:, None])
-            q0 = q0n
-            q1 = q1n
-            at = atn
-        else:
-            tl.store(vn_ptr + cb + tv, vn.to(HT))
+        tl.store(vn_ptr + cb + tv, vn.to(HT))
         S0 = S0 * cd + _mm(tl.trans(kd0), vn, LOWP)
         S1 = S1 * cd + _mm(tl.trans(kd1), vn, LOWP)
         w0 = w0n
@@ -329,21 +310,14 @@ def _scan(qkv, H, parts, lowp=LOWP, bv=BV, sw=SCAN_WARPS, info=None, bvo=BVO, ow
     D = C // (3 * H)
     NT = triton.cdiv(T, BT)
     u, w, qd, kd, attn, cd = parts
+    hst = torch.empty(B * H, NT, D, D, dtype=u.dtype, device=qkv.device)      # state at the start of each chunk
+    vn = torch.empty_like(u)
     state = torch.empty(B, H, D, D, dtype=torch.float32, device=qkv.device)
+    k1 = _chunk_h_kernel[(D // bv, B * H)](u, w, kd, cd, hst, vn, state, NT,
+                                           H=H, D=D, BT=BT, BV=bv, LOWP=lowp, num_warps=sw, num_stages=1)
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
-    if H_FUSE_O:
-        k1 = _chunk_h_kernel[(D // bv, B * H)](u, w, kd, cd, u, u, state, qd, attn, o, T, NT,
-                                               H=H, D=D, BT=BT, BV=bv, LOWP=lowp, FUSE_O=True,
-                                               num_warps=sw, num_stages=1)
-        k2 = k1
-    else:
-        hst = torch.empty(B * H, NT, D, D, dtype=u.dtype, device=qkv.device)  # state at the start of each chunk
-        vn = torch.empty_like(u)
-        k1 = _chunk_h_kernel[(D // bv, B * H)](u, w, kd, cd, hst, vn, state, qd, attn, o, T, NT,
-                                               H=H, D=D, BT=BT, BV=bv, LOWP=lowp, FUSE_O=False,
-                                               num_warps=sw, num_stages=1)
-        k2 = _chunk_o_kernel[(NT, B * H, D // bvo)](qd, attn, hst, vn, o, T, NT,
-                                                    H=H, D=D, BT=BT, BV=bvo, LOWP=lowp, num_warps=ow, num_stages=1)
+    k2 = _chunk_o_kernel[(NT, B * H, D // bvo)](qd, attn, hst, vn, o, T, NT,
+                                                H=H, D=D, BT=BT, BV=bvo, LOWP=lowp, num_warps=ow, num_stages=1)
     if info is not None:
         info["h"] = (k1.n_regs, k1.n_spills)
         info["o"] = (k2.n_regs, k2.n_spills)

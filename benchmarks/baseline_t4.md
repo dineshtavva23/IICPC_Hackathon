@@ -141,3 +141,15 @@ Full `evaluate.py my_submission --quick`: e2e PASS (top-1 1.0000, KL 4.84e-4).
 | conv1d_decode 32 / 256 | 0.0205 / 0.1333 ms | 0.0272 / 0.1434 ms |
 | gdn_prefill 1x4096 / 4x2048 / 1x16384 | 5.45 / 12.06 / 22.12 ms | 5.96 / 13.32 / 24.01 ms |
 | gdn_decode 32 / 256 | 0.3035 / 2.380 ms | 0.3174 / 2.516 ms |
+
+## gdn_prefill state pass (T4, 2026-12-14)
+
+A/B medians (`tools/ab_prefill.py`, 7 alternating rounds), new/old at 1x4096 / 4x2048 / 8x512 / 1x16384:
+
+- Prefetch the next chunk's w, kd, u and decay at the top of each step (1cc7801 vs 2ab02b3):
+  0.977 / 0.989 / 0.978 / 0.981, bit-identical. Kept.
+- Also compute o inside the state pass from the state in registers, dropping the h_i store/reload and the
+  separate o kernel (0f4b941 vs 1cc7801): 1.317 / 1.407 / 1.366 / 1.368. Fused state pass 6.7 ms vs 2.5 + 1.4 ms
+  for h + o at 1x4096. Dropped: more live tiles, and the o matmuls sit on the sequential critical path.
+- BV=16 for the state pass, again: 1.11-1.16. Kept BV=32.
+- gated_rmsnorm tile sweep (rows per program 4-128, 1-8 warps): 238-247 GB/s everywhere, within noise; kept 16 / 4.
