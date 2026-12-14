@@ -13,7 +13,7 @@ from gdn_opt import gdn_prefill as gp  # noqa: E402
 
 H, D = 16, 128
 gp.BT = int(os.environ.get("GDN_BT", gp.BT))                     # e.g. GDN_BT=64 python tools/bench_parts.py
-for _k in ("A_WARPS", "UW_WARPS", "SCAN_WARPS", "O_WARPS", "BV", "BVO"):
+for _k in ("A_WARPS", "UW_WARPS", "SCAN_WARPS", "O_WARPS", "BV", "BVO", "H_PREFETCH", "UW_BD"):
     if os.environ.get("GDN_" + _k):
         setattr(gp, _k, int(os.environ["GDN_" + _k]))
 
@@ -53,7 +53,7 @@ for B, T in [(1, 4096), (8, 512)]:
     st = torch.empty(B, H, D, D, device="cuda")
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device="cuda")
     t_h = ms(lambda: gp._chunk_h_kernel[(D // gp.BV, B * H)](u, w, kd, cd, hst, vn, st, NT, H=H, D=D, BT=gp.BT,
-                                                               BV=gp.BV, LOWP=gp.LOWP, num_warps=gp.SCAN_WARPS,
+                                                               BV=gp.BV, LOWP=gp.LOWP, PREFETCH=gp.H_PREFETCH, num_warps=gp.SCAN_WARPS,
                                                                num_stages=1))
     t_o = ms(lambda: gp._chunk_o_kernel[(NT, B * H, D // gp.BVO)](qd, at, hst, vn, o, T, NT, H=H, D=D, BT=gp.BT,
                                                                     BV=gp.BVO, LOWP=gp.LOWP, num_warps=gp.O_WARPS,
@@ -61,7 +61,7 @@ for B, T in [(1, 4096), (8, 512)]:
     for st_ in (1, 2):
         try:
             t2 = ms(lambda: gp._chunk_h_kernel[(D // gp.BV, B * H)](u, w, kd, cd, hst, vn, st, NT, H=H, D=D,
-                                                                      BT=gp.BT, BV=gp.BV, LOWP=gp.LOWP,
+                                                                      BT=gp.BT, BV=gp.BV, LOWP=gp.LOWP, PREFETCH=gp.H_PREFETCH,
                                                                       num_warps=gp.SCAN_WARPS, num_stages=st_))
             print(f"  h with num_stages={st_}: {t2:6.3f} ms")
         except Exception as ex:  # noqa: BLE001
