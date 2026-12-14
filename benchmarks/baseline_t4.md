@@ -213,3 +213,24 @@ weights int8: dev set top-1 0.9895 (18 mismatches) and decode_b32 2.4x instead o
 | int8 GEMV | 1.0000 | 0.9992 / 3.37e-4 | 0.9991 | 7.04–7.14 ms |
 
 Kept: int8 head for batch-1 decode.
+
+## Full evaluation (no --quick) at 50e603d (T4, Colab, 2026-12-14)
+
+`python evaluate.py my_submission`: all kernels correct (10/10, 11/11, 10/10, 11/11, 16/16); e2e top-1 1.0000 over
+1712 positions, KL 5.03e-4, PASS.
+
+| | speedup |
+|---|---|
+| conv1d_prefill | 27.54x |
+| conv1d_decode | 6.34x |
+| gdn_prefill | 3.97x (5.48 / 11.18 / 20.75 ms) |
+| gdn_decode | 5.29x |
+| gated_rmsnorm | 8.63x |
+| prefill_b1_t4096 | 6.60x (399.9 ms) |
+| prefill_b8_t512 | 6.71x (344.4 ms) |
+| decode_b1_ctx512 | 6.02x (6.99 ms) |
+| decode_b32_ctx256 | 6.86x (14.04 ms) |
+| end-to-end geomean | 6.54x |
+
+`python profile_slots.py my_submission` (our kernels in the reference model): slot share 10.5% / 8.6% / 30.0% / 10.3%
+for the four scenarios, i.e. in the reference model the kernels are not the bottleneck; the Backbone is.
