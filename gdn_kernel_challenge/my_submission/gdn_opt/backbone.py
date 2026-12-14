@@ -13,8 +13,9 @@ Same model as gdnbench/model.py, restructured for speed:
   * Decode attention runs over the whole preallocated cache with a boolean mask of the filled positions, and puts
     the query heads of each KV group in SDPA's query-length dimension (no GQA copy of the cache).
   * Prefill runs in batch slices of at most PREFILL_TOKENS tokens, which bounds activation memory for large B x T.
-  * Batch-1 decode output head (248,320 x 1024, the largest weight read per step): our GEMV over a transposed copy
-    (gdn_opt/qlinear.py), which streams it faster than cuBLAS's GEMV.
+  * Batch-1 decode output head (248,320 x 1024, the largest weight read per step): our GEMV (gdn_opt/qlinear.py)
+    over an int8 copy with one fp32 scale per vocabulary row, which reads half the bytes of the fp16 matrix.
+    The layer weights and every other batch size keep fp16.
 """
 import torch
 import torch.nn.functional as F
@@ -29,7 +30,7 @@ from .rmsnorm import gated_rmsnorm
 PREFILL_TOKENS = 16384
 STATE_DTYPE = torch.float16   # GDN recurrent state in the decode cache (math stays fp32; halves state traffic)
 W8_DECODE = False            # decode step: int8 weight-only projections and MLPs
-HEAD_GEMV = "fp16"           # batch-1 decode output head through our GEMV: "fp16" (transposed copy), "int8", or None
+HEAD_GEMV = "int8"           # batch-1 decode output head through our GEMV: "int8" (per-row scales), "fp16" (transposed copy) or None
 
 
 def _rms_zc(x, w1, eps, dt):
