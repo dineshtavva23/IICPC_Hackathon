@@ -74,8 +74,8 @@ def conv1d_prefill(x, weight):
     return y, state
 
 
-DEC_BC = 256
-DEC_WARPS = 2
+DEC_BC = 128
+DEC_WARPS = 1
 
 
 def conv1d_decode(x, conv_state, weight, bc=None, warps=None):

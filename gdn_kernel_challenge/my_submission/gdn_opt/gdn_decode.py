@@ -54,8 +54,9 @@ def gdn_decode(qkv, a, b, A_log, dt_bias, state, bv=None, warps=None):
     H = A_log.numel()
     D = qkv.shape[1] // (3 * H)
     o = torch.empty(B, H, D, dtype=qkv.dtype, device=qkv.device)
-    BV = bv or (16 if B * H < 256 else 32)   # small batches: more programs to fill the GPU
+    big = B * H >= 256                       # small batches: narrower slices, more programs to fill the GPU
+    BV = bv or (64 if big else 16)
     grid = (D // BV, B * H)
     _gdn_decode_kernel[grid](qkv, a, b, A_log, dt_bias, state, o, D ** -0.5, H=H, D=D, BV=BV,
-                             num_warps=warps or 4)
+                             num_warps=warps or (8 if big else 4))
     return o
