@@ -47,7 +47,10 @@ import torch
 import triton
 import triton.language as tl
 
-BT = 32         # chunk length; the algorithm is exact for any chunk length (the blockwise inverse assumes BT = 32)
+BT = 32         # chunk length; the algorithm is exact for any chunk length (the blockwise inverse assumes BT = 32).
+                # 64 (flash-linear-attention's and TFLA's choice: half the sequential steps and stored states) was
+                # tried with a 4x4-block inverse: on sm_75 the doubled tiles spill registers, and even the best
+                # spill-free setting was slower per kernel (state pass 2.9 vs 2.3 ms, o 2.2 vs 1.7 ms at 1x4096).
 LOWP = True     # fp16-input / fp32-accumulate matmuls outside the inverse
 BK = 32         # column slice width for the Gram matrices in kernel 1
 BV = 32         # value-dimension slice per state-pass program
@@ -56,8 +59,6 @@ UW_WARPS = 4
 SCAN_WARPS = 8   # h kernel
 BVO = 32
 O_WARPS = 8      # 4 warps spill registers in the fp16 output matmuls on sm_75
-H_PREFETCH = 1   # state pass: load chunk i+1's inputs while chunk i computes
-UW_BD = 64       # head-dimension slice per u/w program
 
 
 @triton.jit
@@ -134,58 +135,26 @@ def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn
     A00 = tl.load(ib + q16)
     A10 = tl.load(ib + 16 * BT + q16)
     A11 = tl.load(ib + 16 * BT + 16 + q16)
-    if BT == 32:
-        eye = (s16[:, None] == s16[None, :]).to(tl.float32)
-        # forward substitution one row at a time (as in flash-linear-attention's solve_tril): X = inv - I,
-        # X[i] = -A[i] - sum_j A[i, j] X[j]; rows 0 and 1 are already -A. The two 16x16 chains are interleaved.
-        X00 = -A00
-        X11 = -A11
-        for row in range(2, 16):
-            a0 = -tl.load(ib + row * BT + s16)
-            a1 = -tl.load(ib + (16 + row) * BT + 16 + s16)
-            a0 = a0 + tl.sum(a0[:, None] * X00, 0)
-            a1 = a1 + tl.sum(a1[:, None] * X11, 0)
-            X00 = tl.where(s16[:, None] == row, a0[None, :], X00)
-            X11 = tl.where(s16[:, None] == row, a1[None, :], X11)
-        inv00 = X00 + eye
-        inv11 = X11 + eye
-        inv10 = -tl.dot(inv11, tl.dot(A10, inv00, input_precision="ieee"), input_precision="ieee")
-        tl.debug_barrier()
-        tl.store(ib + q16, inv00)
-        tl.store(ib + 16 + q16, tl.zeros([16, 16], dtype=tl.float32))
-        tl.store(ib + 16 * BT + q16, inv10)
-        tl.store(ib + 16 * BT + 16 + q16, inv11)
-    else:
-        # BT = 16 * NB: the NB diagonal 16x16 blocks are solved together as one [NB, 16, 16] tile by the same
-        # row-by-row substitution, then the off-diagonal blocks row by row (j ascending, so a slot is overwritten
-        # only after its A block was last read): inv_ij = -inv_ii sum_{k=j..i-1} A_ik inv_kj.
-        NB: tl.constexpr = BT // 16
-        bo = tl.arange(0, NB) * (16 * BT + 16)         # offset of diagonal block b
-        o3 = bo[:, None, None] + s16[None, :, None] * BT + s16[None, None, :]
-        X = -tl.load(ib + o3)
-        for row in range(2, 16):
-            av = -tl.load(ib + bo[:, None] + row * BT + s16[None, :])
-            av = av + tl.sum(av[:, :, None] * X, 1)
-            X = tl.where(s16[None, :, None] == row, av[:, None, :], X)
-        eye3 = (s16[None, :, None] == s16[None, None, :]).to(tl.float32)
-        tl.debug_barrier()
-        tl.store(ib + o3, X + eye3)
-        z16 = tl.zeros([16, 16], dtype=tl.float32)
-        for bi_ in tl.static_range(NB):
-            for bj in tl.static_range(bi_ + 1, NB):
-                tl.store(ib + bi_ * 16 * BT + bj * 16 + q16, z16)
-        tl.debug_barrier()
-        for bi_ in tl.static_range(1, NB):
-            inv_ii = tl.load(ib + bi_ * 16 * BT + bi_ * 16 + q16)
-            for bj in tl.static_range(0, bi_):
-                acc = tl.zeros([16, 16], dtype=tl.float32)
-                for bk in tl.static_range(bj, bi_):
-                    acc += tl.dot(tl.load(ib + bi_ * 16 * BT + bk * 16 + q16),
-                                  tl.load(ib + bk * 16 * BT + bj * 16 + q16), input_precision="ieee")
-                res = -tl.dot(inv_ii, acc, input_precision="ieee")
-                tl.debug_barrier()
-                tl.store(ib + bi_ * 16 * BT + bj * 16 + q16, res)
-                tl.debug_barrier()
+    eye = (s16[:, None] == s16[None, :]).to(tl.float32)
+    # forward substitution one row at a time (as in flash-linear-attention's solve_tril): X = inv - I,
+    # X[i] = -A[i] - sum_j A[i, j] X[j]; rows 0 and 1 are already -A. The two 16x16 chains are interleaved.
+    X00 = -A00
+    X11 = -A11
+    for row in range(2, 16):
+        a0 = -tl.load(ib + row * BT + s16)
+        a1 = -tl.load(ib + (16 + row) * BT + 16 + s16)
+        a0 = a0 + tl.sum(a0[:, None] * X00, 0)
+        a1 = a1 + tl.sum(a1[:, None] * X11, 0)
+        X00 = tl.where(s16[:, None] == row, a0[None, :], X00)
+        X11 = tl.where(s16[:, None] == row, a1[None, :], X11)
+    inv00 = X00 + eye
+    inv11 = X11 + eye
+    inv10 = -tl.dot(inv11, tl.dot(A10, inv00, input_precision="ieee"), input_precision="ieee")
+    tl.debug_barrier()
+    tl.store(ib + q16, inv00)
+    tl.store(ib + 16 + q16, tl.zeros([16, 16], dtype=tl.float32))
+    tl.store(ib + 16 * BT + q16, inv10)
+    tl.store(ib + 16 * BT + 16 + q16, inv11)
 
 
 @triton.jit
@@ -230,15 +199,13 @@ def _chunk_uw_kernel(qkv_ptr, inv_ptr, vec_ptr, u_ptr, w_ptr, qd_ptr, kd_ptr, cd
 
 @triton.jit
 def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, NT,
-                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, LOWP: tl.constexpr,
-                    PREFETCH: tl.constexpr):
+                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, LOWP: tl.constexpr):
     """Sequential over chunks: stores each chunk's starting state h_i and vn_i = u_i - w_i h_i, then advances
     S = e^(gc_last) S + kd^T vn. Only what the recurrence needs is inside the loop; o is computed afterwards.
-    With PREFETCH the next chunk's w, kd, u and decay are loaded at the top of each step, so their memory latency
-    overlaps this step's matmuls instead of stalling the dependent chain (~2% overall at BT = 32; at BT = 64 the
-    doubled tiles no longer fit in registers). Computing o here as well, from the state still in registers,
-    removes the h_i round trip but measured 32-41% slower (more live tiles, and the o matmuls land on the
-    sequential critical path), so o stays a separate parallel kernel."""
+    The next chunk's w, kd, u and decay are loaded at the top of each step, so their memory latency overlaps this
+    step's matmuls instead of stalling the dependent chain (~2% overall). Computing o here as well, from the state
+    still in registers, removes the h_i round trip but measured 32-41% slower (more live tiles, and the o matmuls
+    land on the sequential critical path), so o stays a separate parallel kernel."""
     pid_v = tl.program_id(0)
     bh = tl.program_id(1)
     DH: tl.constexpr = D // 2
@@ -252,53 +219,36 @@ def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, NT,
     HT = h_ptr.dtype.element_ty
     S0 = tl.zeros([DH, BV], dtype=tl.float32)          # state rows (key dims) 0..63
     S1 = tl.zeros([DH, BV], dtype=tl.float32)          # state rows 64..127
-    if PREFETCH:
-        cb = hb * BT * D
-        w0 = tl.load(w_ptr + cb + tk)
-        w1 = tl.load(w_ptr + cb + DH + tk)
-        kd0 = tl.load(kd_ptr + cb + tk)
-        kd1 = tl.load(kd_ptr + cb + DH + tk)
-        u = tl.load(u_ptr + cb + tv)
-        cd = tl.load(cd_ptr + hb)
-        for i in range(NT):
-            cb = (hb + i) * BT * D
-            hc = (hb + i) * D * D
-            nx = hb + tl.minimum(i + 1, NT - 1)        # the last step reloads its own chunk: in bounds, unused
-            nb = nx * BT * D
-            w0n = tl.load(w_ptr + nb + tk)
-            w1n = tl.load(w_ptr + nb + DH + tk)
-            kd0n = tl.load(kd_ptr + nb + tk)
-            kd1n = tl.load(kd_ptr + nb + DH + tk)
-            un = tl.load(u_ptr + nb + tv)
-            cdn = tl.load(cd_ptr + nx)
-            tl.store(h_ptr + hc + th, S0.to(HT))
-            tl.store(h_ptr + hc + DH * D + th, S1.to(HT))
-            vn = u.to(tl.float32) - _mm(w0, S0, LOWP) - _mm(w1, S1, LOWP)
-            tl.store(vn_ptr + cb + tv, vn.to(HT))
-            S0 = S0 * cd + _mm(tl.trans(kd0), vn, LOWP)
-            S1 = S1 * cd + _mm(tl.trans(kd1), vn, LOWP)
-            w0 = w0n
-            w1 = w1n
-            kd0 = kd0n
-            kd1 = kd1n
-            u = un
-            cd = cdn
-    else:
-        for i in range(NT):
-            cb = (hb + i) * BT * D
-            hc = (hb + i) * D * D
-            tl.store(h_ptr + hc + th, S0.to(HT))
-            tl.store(h_ptr + hc + DH * D + th, S1.to(HT))
-            w0 = tl.load(w_ptr + cb + tk)
-            w1 = tl.load(w_ptr + cb + DH + tk)
-            u = tl.load(u_ptr + cb + tv).to(tl.float32)
-            vn = u - _mm(w0, S0, LOWP) - _mm(w1, S1, LOWP)
-            tl.store(vn_ptr + cb + tv, vn.to(HT))
-            kd0 = tl.load(kd_ptr + cb + tk)
-            kd1 = tl.load(kd_ptr + cb + DH + tk)
-            cd = tl.load(cd_ptr + hb + i)
-            S0 = S0 * cd + _mm(tl.trans(kd0), vn, LOWP)
-            S1 = S1 * cd + _mm(tl.trans(kd1), vn, LOWP)
+    cb = hb * BT * D
+    w0 = tl.load(w_ptr + cb + tk)
+    w1 = tl.load(w_ptr + cb + DH + tk)
+    kd0 = tl.load(kd_ptr + cb + tk)
+    kd1 = tl.load(kd_ptr + cb + DH + tk)
+    u = tl.load(u_ptr + cb + tv)
+    cd = tl.load(cd_ptr + hb)
+    for i in range(NT):
+        cb = (hb + i) * BT * D
+        hc = (hb + i) * D * D
+        nx = hb + tl.minimum(i + 1, NT - 1)            # the last step reloads its own chunk: in bounds, unused
+        nb = nx * BT * D
+        w0n = tl.load(w_ptr + nb + tk)
+        w1n = tl.load(w_ptr + nb + DH + tk)
+        kd0n = tl.load(kd_ptr + nb + tk)
+        kd1n = tl.load(kd_ptr + nb + DH + tk)
+        un = tl.load(u_ptr + nb + tv)
+        cdn = tl.load(cd_ptr + nx)
+        tl.store(h_ptr + hc + th, S0.to(HT))
+        tl.store(h_ptr + hc + DH * D + th, S1.to(HT))
+        vn = u.to(tl.float32) - _mm(w0, S0, LOWP) - _mm(w1, S1, LOWP)
+        tl.store(vn_ptr + cb + tv, vn.to(HT))
+        S0 = S0 * cd + _mm(tl.trans(kd0), vn, LOWP)
+        S1 = S1 * cd + _mm(tl.trans(kd1), vn, LOWP)
+        w0 = w0n
+        w1 = w1n
+        kd0 = kd0n
+        kd1 = kd1n
+        u = un
+        cd = cdn
     sb = S_ptr + bh.to(tl.int64) * D * D
     tl.store(sb + dh[:, None] * D + dv[None, :], S0)
     tl.store(sb + (DH + dh)[:, None] * D + dv[None, :], S1)
@@ -349,7 +299,7 @@ def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=No
     qd = torch.empty_like(u)
     kd = torch.empty_like(u)
     cd = torch.empty(B * H, NT, dtype=torch.float32, device=dev)
-    BD = UW_BD
+    BD = D // 2
     k2 = _chunk_uw_kernel[(NT, B * H, D // BD)](qkv, inv, vec, u, w, qd, kd, cd, T, NT,
                                                 H=H, D=D, BT=BT, BD=BD, LOWP=lowp, num_warps=uw, num_stages=1)
     if info is not None:
@@ -367,8 +317,7 @@ def _scan(qkv, H, parts, lowp=LOWP, bv=BV, sw=SCAN_WARPS, info=None, bvo=BVO, ow
     vn = torch.empty_like(u)
     state = torch.empty(B, H, D, D, dtype=torch.float32, device=qkv.device)
     k1 = _chunk_h_kernel[(D // bv, B * H)](u, w, kd, cd, hst, vn, state, NT,
-                                           H=H, D=D, BT=BT, BV=bv, LOWP=lowp, PREFETCH=H_PREFETCH,
-                                           num_warps=sw, num_stages=1)
+                                           H=H, D=D, BT=BT, BV=bv, LOWP=lowp, num_warps=sw, num_stages=1)
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
     k2 = _chunk_o_kernel[(NT, B * H, D // bvo)](qd, attn, hst, vn, o, T, NT,
                                                 H=H, D=D, BT=BT, BV=bvo, LOWP=lowp, num_warps=ow, num_stages=1)

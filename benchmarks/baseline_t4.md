@@ -153,3 +153,18 @@ A/B medians (`tools/ab_prefill.py`, 7 alternating rounds), new/old at 1x4096 / 4
   for h + o at 1x4096. Dropped: more live tiles, and the o matmuls sit on the sequential critical path.
 - BV=16 for the state pass, again: 1.11-1.16. Kept BV=32.
 - gated_rmsnorm tile sweep (rows per program 4-128, 1-8 warps): 238-247 GB/s everywhere, within noise; kept 16 / 4.
+
+## 64-token chunks (T4, 2026-12-14): dropped
+
+Following TFLA (arXiv 2503.14376) and flash-linear-attention (chunk 64): fewer sequential state-pass steps and half
+the stored states. Implemented with a 4x4-block inverse (58862f3); output within 6e-4 of BT=32.
+
+| 1x4096, per kernel | BT=32 | BT=64 default | BT=64, 8 warps A/uw | BT=64, no prefetch, BV=BVO=16, uw slice 32 |
+|---|---|---|---|---|
+| A (inverse) | 1.40 ms | 1.79 ms | 1.20-4.35 ms (noisy) | 1.70-4.36 ms |
+| state pass | 2.30 ms | 10.20 ms (258 spills) | 10.26 ms | 2.86 ms (0 spills) |
+| o | 1.74 ms | 2.99 ms (92 spills) | 2.99 ms | 2.19 ms (0 spills) |
+| whole gdn_prefill (A/B) | 1.00 | 4.01x slower | 2.94x slower | - |
+
+On sm_75 the larger tiles do not fit in 255 registers; without spills the per-step cost still grows more than the
+step count shrinks. Kept BT=32.

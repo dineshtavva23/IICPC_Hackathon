@@ -1,7 +1,6 @@
 """Check the two gdn_prefill kernels separately against PyTorch, intermediate by intermediate.
 
     python tools/test_prefill.py          (run from gdn_kernel_challenge/)
-    GDN_BT=64 python tools/test_prefill.py  (another chunk length)
 
 1. _chunk_prep_kernel: u, w, qd, kd, attn, cd vs. the same quantities computed in fp64 PyTorch.
 2. _chunk_scan_kernel fed with the PyTorch intermediates: o and the final state vs. reference.gdn_prefill.
@@ -20,7 +19,6 @@ sys.path.insert(0, os.path.join(HERE, "..", "my_submission"))
 from gdnbench import reference  # noqa: E402
 from gdn_opt import gdn_prefill as gp  # noqa: E402
 
-gp.BT = int(os.environ.get("GDN_BT", gp.BT))
 H, D, BT = 16, 128, gp.BT
 dev = "cuda"
 
