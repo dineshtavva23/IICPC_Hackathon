@@ -119,3 +119,25 @@ Full `evaluate.py my_submission --quick`: e2e PASS (top-1 1.0000, KL 4.84e-4); g
 Our absolute times match the previous run within noise; the geomean moved mostly because the baseline's decode_b1
 time varies between runs (41-52 ms). gdn_prefill: 5.96 / 13.32 / 24.01 ms (was 6.03 / 13.88 / 25.12 ms on the same
 runtime); its ratio reads 3.46x because the baseline measured 21.9 ms at 1x4096 this time (26.1 ms before).
+
+## Decode tiles + row-substitution inverse (T4, 2026-12-14, commit 23d29a2)
+
+- conv1d_decode reads/writes each channel's 4-tap window as one [BC, 4] tile (was 4 strided scalar accesses);
+  BC=128, 1 warp.
+- gdn_decode uses 64-wide value slices with 8 warps when B*H >= 256 (~225 GB/s on the fp32 state at B=256).
+- gdn_prefill kernel A inverts its 16x16 blocks by row-by-row substitution (A/B vs matmul steps: 0.966-0.971).
+
+Full `evaluate.py my_submission --quick`: e2e PASS (top-1 1.0000, KL 4.84e-4).
+
+| scenario | baseline | ours | speedup | ours, previous run |
+|---|---|---|---|---|
+| prefill_b1_t4096 | 2372.16 ms | 365.06 ms | 6.50x | 378.72 ms |
+| prefill_b8_t512 | 2090.21 ms | 322.05 ms | 6.50x | 342.44 ms |
+| decode_b1_ctx512 | 42.06 ms | 8.22 ms | 5.12x | 8.24 ms |
+| decode_b32_ctx256 | 91.87 ms | 13.87 ms | 6.63x | 14.31 ms |
+
+| kernel shape | ours | previous run |
+|---|---|---|
+| conv1d_decode 32 / 256 | 0.0205 / 0.1333 ms | 0.0272 / 0.1434 ms |
+| gdn_prefill 1x4096 / 4x2048 / 1x16384 | 5.45 / 12.06 / 22.12 ms | 5.96 / 13.32 / 24.01 ms |
+| gdn_decode 32 / 256 | 0.3035 / 2.380 ms | 0.3174 / 2.516 ms |
