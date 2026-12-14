@@ -56,6 +56,8 @@ UW_WARPS = 4
 SCAN_WARPS = 8   # h kernel
 BVO = 32
 O_WARPS = 8      # 4 warps spill registers in the fp16 output matmuls on sm_75
+H_PREFETCH = 1   # state pass: load chunk i+1's inputs while chunk i computes
+UW_BD = 64       # head-dimension slice per u/w program
 
 
 @triton.jit
@@ -228,13 +230,15 @@ def _chunk_uw_kernel(qkv_ptr, inv_ptr, vec_ptr, u_ptr, w_ptr, qd_ptr, kd_ptr, cd
 
 @triton.jit
 def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, NT,
-                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, LOWP: tl.constexpr):
+                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, LOWP: tl.constexpr,
+                    PREFETCH: tl.constexpr):
     """Sequential over chunks: stores each chunk's starting state h_i and vn_i = u_i - w_i h_i, then advances
     S = e^(gc_last) S + kd^T vn. Only what the recurrence needs is inside the loop; o is computed afterwards.
-    The next chunk's w, kd, u and decay are loaded at the top of each step, so their memory latency overlaps this
-    step's matmuls instead of stalling the dependent chain (~2% overall). Computing o here as well, from the state
-    still in registers, removes the h_i round trip but measured 32-41% slower (more live tiles, and the o matmuls
-    land on the sequential critical path), so o stays a separate parallel kernel."""
+    With PREFETCH the next chunk's w, kd, u and decay are loaded at the top of each step, so their memory latency
+    overlaps this step's matmuls instead of stalling the dependent chain (~2% overall at BT = 32; at BT = 64 the
+    doubled tiles no longer fit in registers). Computing o here as well, from the state still in registers,
+    removes the h_i round trip but measured 32-41% slower (more live tiles, and the o matmuls land on the
+    sequential critical path), so o stays a separate parallel kernel."""
     pid_v = tl.program_id(0)
     bh = tl.program_id(1)
     DH: tl.constexpr = D // 2
@@ -248,36 +252,53 @@ def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, NT,
     HT = h_ptr.dtype.element_ty
     S0 = tl.zeros([DH, BV], dtype=tl.float32)          # state rows (key dims) 0..63
     S1 = tl.zeros([DH, BV], dtype=tl.float32)          # state rows 64..127
-    cb = hb * BT * D
-    w0 = tl.load(w_ptr + cb + tk)
-    w1 = tl.load(w_ptr + cb + DH + tk)
-    kd0 = tl.load(kd_ptr + cb + tk)
-    kd1 = tl.load(kd_ptr + cb + DH + tk)
-    u = tl.load(u_ptr + cb + tv)
-    cd = tl.load(cd_ptr + hb)
-    for i in range(NT):
-        cb = (hb + i) * BT * D
-        hc = (hb + i) * D * D
-        nx = hb + tl.minimum(i + 1, NT - 1)            # the last step reloads its own chunk: in bounds, unused
-        nb = nx * BT * D
-        w0n = tl.load(w_ptr + nb + tk)
-        w1n = tl.load(w_ptr + nb + DH + tk)
-        kd0n = tl.load(kd_ptr + nb + tk)
-        kd1n = tl.load(kd_ptr + nb + DH + tk)
-        un = tl.load(u_ptr + nb + tv)
-        cdn = tl.load(cd_ptr + nx)
-        tl.store(h_ptr + hc + th, S0.to(HT))
-        tl.store(h_ptr + hc + DH * D + th, S1.to(HT))
-        vn = u.to(tl.float32) - _mm(w0, S0, LOWP) - _mm(w1, S1, LOWP)
-        tl.store(vn_ptr + cb + tv, vn.to(HT))
-        S0 = S0 * cd + _mm(tl.trans(kd0), vn, LOWP)
-        S1 = S1 * cd + _mm(tl.trans(kd1), vn, LOWP)
-        w0 = w0n
-        w1 = w1n
-        kd0 = kd0n
-        kd1 = kd1n
-        u = un
-        cd = cdn
+    if PREFETCH:
+        cb = hb * BT * D
+        w0 = tl.load(w_ptr + cb + tk)
+        w1 = tl.load(w_ptr + cb + DH + tk)
+        kd0 = tl.load(kd_ptr + cb + tk)
+        kd1 = tl.load(kd_ptr + cb + DH + tk)
+        u = tl.load(u_ptr + cb + tv)
+        cd = tl.load(cd_ptr + hb)
+        for i in range(NT):
+            cb = (hb + i) * BT * D
+            hc = (hb + i) * D * D
+            nx = hb + tl.minimum(i + 1, NT - 1)        # the last step reloads its own chunk: in bounds, unused
+            nb = nx * BT * D
+            w0n = tl.load(w_ptr + nb + tk)
+            w1n = tl.load(w_ptr + nb + DH + tk)
+            kd0n = tl.load(kd_ptr + nb + tk)
+            kd1n = tl.load(kd_ptr + nb + DH + tk)
+            un = tl.load(u_ptr + nb + tv)
+            cdn = tl.load(cd_ptr + nx)
+            tl.store(h_ptr + hc + th, S0.to(HT))
+            tl.store(h_ptr + hc + DH * D + th, S1.to(HT))
+            vn = u.to(tl.float32) - _mm(w0, S0, LOWP) - _mm(w1, S1, LOWP)
+            tl.store(vn_ptr + cb + tv, vn.to(HT))
+            S0 = S0 * cd + _mm(tl.trans(kd0), vn, LOWP)
+            S1 = S1 * cd + _mm(tl.trans(kd1), vn, LOWP)
+            w0 = w0n
+            w1 = w1n
+            kd0 = kd0n
+            kd1 = kd1n
+            u = un
+            cd = cdn
+    else:
+        for i in range(NT):
+            cb = (hb + i) * BT * D
+            hc = (hb + i) * D * D
+            tl.store(h_ptr + hc + th, S0.to(HT))
+            tl.store(h_ptr + hc + DH * D + th, S1.to(HT))
+            w0 = tl.load(w_ptr + cb + tk)
+            w1 = tl.load(w_ptr + cb + DH + tk)
+            u = tl.load(u_ptr + cb + tv).to(tl.float32)
+            vn = u - _mm(w0, S0, LOWP) - _mm(w1, S1, LOWP)
+            tl.store(vn_ptr + cb + tv, vn.to(HT))
+            kd0 = tl.load(kd_ptr + cb + tk)
+            kd1 = tl.load(kd_ptr + cb + DH + tk)
+            cd = tl.load(cd_ptr + hb + i)
+            S0 = S0 * cd + _mm(tl.trans(kd0), vn, LOWP)
+            S1 = S1 * cd + _mm(tl.trans(kd1), vn, LOWP)
     sb = S_ptr + bh.to(tl.int64) * D * D
     tl.store(sb + dh[:, None] * D + dv[None, :], S0)
     tl.store(sb + (DH + dh)[:, None] * D + dv[None, :], S1)
@@ -328,7 +349,7 @@ def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=No
     qd = torch.empty_like(u)
     kd = torch.empty_like(u)
     cd = torch.empty(B * H, NT, dtype=torch.float32, device=dev)
-    BD = D // 2
+    BD = UW_BD
     k2 = _chunk_uw_kernel[(NT, B * H, D // BD)](qkv, inv, vec, u, w, qd, kd, cd, T, NT,
                                                 H=H, D=D, BT=BT, BD=BD, LOWP=lowp, num_warps=uw, num_stages=1)
     if info is not None:
@@ -346,7 +367,8 @@ def _scan(qkv, H, parts, lowp=LOWP, bv=BV, sw=SCAN_WARPS, info=None, bvo=BVO, ow
     vn = torch.empty_like(u)
     state = torch.empty(B, H, D, D, dtype=torch.float32, device=qkv.device)
     k1 = _chunk_h_kernel[(D // bv, B * H)](u, w, kd, cd, hst, vn, state, NT,
-                                           H=H, D=D, BT=BT, BV=bv, LOWP=lowp, num_warps=sw, num_stages=1)
+                                           H=H, D=D, BT=BT, BV=bv, LOWP=lowp, PREFETCH=H_PREFETCH,
+                                           num_warps=sw, num_stages=1)
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
     k2 = _chunk_o_kernel[(NT, B * H, D // bvo)](qd, attn, hst, vn, o, T, NT,
                                                 H=H, D=D, BT=BT, BV=bvo, LOWP=lowp, num_warps=ow, num_stages=1)
