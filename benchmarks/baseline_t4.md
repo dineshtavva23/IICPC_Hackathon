@@ -197,3 +197,19 @@ Full `evaluate.py my_submission --quick` at a400fa3 (this run's GPU was slower o
 
 gdn_prefill 1x4096 / 4x2048 / 1x16384: 5.41 / 11.58 / 19.57 ms (4.22x; previous run 5.45 / 12.06 / 22.12 ms).
 Other kernels: conv1d_prefill 27.52x, conv1d_decode 6.40x, gdn_decode 5.31x, gated_rmsnorm 8.64x.
+
+## Decode weights: int8 / GEMV experiments (T4, Colab, 2026-12-14)
+
+Output head 248,320 x 1024, batch 1 (tools/bench_head.py): cuBLAS fp16 3.17 ms; our GEMV over a transposed fp16 copy
+1.91–2.0 ms; our GEMV over int8 (per-row scales) 1.07–1.11 ms, rel. error 7.9e-3.
+
+Layer weights in int8 (tools/bench_w8.py): at batch 1 no faster than cuBLAS fp16 for the small matrices (e.g. out
+45 vs 21 us, down 63 vs 34 us); at batch 32 our tensor-core int8 kernel was 3–10x slower than cuBLAS. With all decode
+weights int8: dev set top-1 0.9895 (18 mismatches) and decode_b32 2.4x instead of 6.8x. Dropped; layers keep fp16.
+
+| batch-1 head | dev top-1 | b1 set (2,560 pos.) top-1 / KL | stress set top-1 | decode_b1 |
+|---|---|---|---|---|
+| fp16 GEMV | 1.0000 | 1.0000 / 2.70e-4 | 0.9991 | 7.91–7.97 ms |
+| int8 GEMV | 1.0000 | 0.9992 / 3.37e-4 | 0.9991 | 7.04–7.14 ms |
+
+Kept: int8 head for batch-1 decode.
