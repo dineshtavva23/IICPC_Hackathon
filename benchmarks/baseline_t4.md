@@ -168,3 +168,19 @@ the stored states. Implemented with a 4x4-block inverse (58862f3); output within
 
 On sm_75 the larger tiles do not fit in 255 registers; without spills the per-step cost still grows more than the
 step count shrinks. Kept BT=32.
+
+## Output kernel: one program per chunk (T4, 2026-12-14)
+
+`_chunk_o` loops over NV value slices per program, loading qd and attn once. A/B vs 8be275d, new/old at
+1x4096 / 4x2048 / 8x512 / 1x16384 (bit-identical output):
+
+| setting | new/old |
+|---|---|
+| NV=2, 8 warps | 0.985 / 0.981 / 0.981 / 0.981 |
+| NV=4, 8 warps | 0.973 / 0.973 / 0.971 / 0.975 |
+| **NV=4, 4 warps (kept)** | 0.885-0.897 / 0.912-0.918 / 0.892-0.896 / 0.927-0.930 (two runs) |
+| NV=4, 2 warps | 0.920 / 0.925 / 0.921 / 0.936 |
+| NV=2, 4 warps | 0.907 / 0.924 / 0.902 / 0.936 |
+| NV=2, BVO=64, 4 warps | 0.940 / 0.931 / 0.939 / 0.926 |
+| BVO=128 (one slice), 4 warps | 3.0 (spills) |
+| BVO=16 with NV=2 or 8 | 1.04-1.08 |

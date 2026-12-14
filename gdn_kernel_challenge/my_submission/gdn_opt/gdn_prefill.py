@@ -31,7 +31,9 @@ state h_i, then does
     vn = u - w S,   S = e^(gc_last) S + kd^T vn
 and finally writes S in fp32. Only the recurrence is inside the sequential loop.
 
-Kernel 4, _chunk_o (parallel over chunks, heads and value slices): o = qd h_i + attn vn, written in the input dtype.
+Kernel 4, _chunk_o (parallel over chunks and heads): o = qd h_i + attn vn, written in the input dtype. One program
+loops over the four 32-wide value slices, so qd and attn are loaded once per chunk instead of once per slice
+(7-11% faster overall than one program per slice; a single 128-wide slice spills registers and is 3x slower).
 (Splitting the state pass from the output pass follows flash-linear-attention's chunk_fwd_h / chunk_fwd_o.)
 
 Precision: kernel 1 is entirely fp32 (IEEE): k k^T, q k^T and the inverse. With LOWP=True the matmuls of kernels 2
@@ -58,8 +60,8 @@ A_WARPS = 4
 UW_WARPS = 4
 SCAN_WARPS = 8   # h kernel
 BVO = 32
-O_WARPS = 8      # 4 warps spill registers in the fp16 output matmuls on sm_75
-O_NV = 1         # value slices per output program (qd and attn loaded once for all of them)
+O_WARPS = 4
+O_NV = 4         # value slices per output program: qd and attn are loaded once per chunk, not once per slice
 
 
 @triton.jit
