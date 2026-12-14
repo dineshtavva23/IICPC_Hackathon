@@ -184,3 +184,16 @@ step count shrinks. Kept BT=32.
 | NV=2, BVO=64, 4 warps | 0.940 / 0.931 / 0.939 / 0.926 |
 | BVO=128 (one slice), 4 warps | 3.0 (spills) |
 | BVO=16 with NV=2 or 8 | 1.04-1.08 |
+
+Full `evaluate.py my_submission --quick` at a400fa3 (this run's GPU was slower overall: baseline prefill_b1_t4096
+2723.7 ms vs 2372.2 ms last time, so compare speedups): e2e PASS (top-1 1.0000, KL 4.84e-4), geomean **6.27x**.
+
+| scenario | ours | speedup |
+|---|---|---|
+| prefill_b1_t4096 | 416.64 ms | 6.52x |
+| prefill_b8_t512 | 346.61 ms | 6.71x |
+| decode_b1_ctx512 | 8.25 ms | 5.20x |
+| decode_b32_ctx256 | 14.12 ms | 6.80x |
+
+gdn_prefill 1x4096 / 4x2048 / 1x16384: 5.41 / 11.58 / 19.57 ms (4.22x; previous run 5.45 / 12.06 / 22.12 ms).
+Other kernels: conv1d_prefill 27.52x, conv1d_decode 6.40x, gdn_decode 5.31x, gated_rmsnorm 8.64x.
