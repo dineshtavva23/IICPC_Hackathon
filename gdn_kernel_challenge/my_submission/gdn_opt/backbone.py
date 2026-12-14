@@ -13,9 +13,8 @@ Same model as gdnbench/model.py, restructured for speed:
   * Decode attention runs over the whole preallocated cache with a boolean mask of the filled positions, and puts
     the query heads of each KV group in SDPA's query-length dimension (no GQA copy of the cache).
   * Prefill runs in batch slices of at most PREFILL_TOKENS tokens, which bounds activation memory for large B x T.
-  * Decode step weights: int8 copies (one fp32 scale per output row, gdn_opt/qlinear.py) of every projection, MLP
-    and the output head; decode reads each weight once per step, so this halves its dominant memory traffic.
-    Prefill (compute-bound) keeps the fp16 weights.
+  * Batch-1 decode output head (248,320 x 1024, the largest weight read per step): our GEMV over a transposed copy
+    (gdn_opt/qlinear.py), which streams it faster than cuBLAS's GEMV.
 """
 import torch
 import torch.nn.functional as F
@@ -29,8 +28,8 @@ from .rmsnorm import gated_rmsnorm
 
 PREFILL_TOKENS = 16384
 STATE_DTYPE = torch.float16   # GDN recurrent state in the decode cache (math stays fp32; halves state traffic)
-W8_DECODE = True             # decode step: int8 weight-only projections and MLPs (halves the weight bytes per step)
-W8_LM_HEAD = True            # decode step: int8 output head too
+W8_DECODE = False            # decode step: int8 weight-only projections and MLPs
+HEAD_GEMV = "fp16"           # batch-1 decode output head through our GEMV: "fp16" (transposed copy), "int8", or None
 
 
 def _rms_zc(x, w1, eps, dt):
@@ -86,8 +85,11 @@ class Backbone:
                 for k in ("w_in", "out", "gate_up", "down", "w_qkv", "o"):
                     if k in L:
                         self.w8[id(L[k])] = quantize(L[k])
-        if W8_LM_HEAD:
-            self.w8[id(self.embed)] = quantize(self.embed)
+        self.head_t = None          # transposed output head for the batch-1 GEMV
+        if HEAD_GEMV == "int8":
+            self.head_t = quantize(self.embed)
+        elif HEAD_GEMV == "fp16":
+            self.head_t = (self.embed.t().contiguous(), None)
         self.dev = dev
         self.key = None             # (B, max_len) of the current buffers / graph
         self.graph = None
@@ -221,7 +223,8 @@ class Backbone:
                 x = self._lin(o.reshape(B, -1) * torch.sigmoid(gate), L["o"], True)
             x = self._mlp(L, h, x, True)
         self.pos.add_(1)
-        return self._lin(add_rmsnorm(h, x, self.final_norm, d.eps, dt), self.embed, True)
+        y = add_rmsnorm(h, x, self.final_norm, d.eps, dt)
+        return linear_w8(y, *self.head_t) if (self.head_t is not None and B == 1) else F.linear(y, self.embed)
 
     @torch.no_grad()
     def decode(self, input_ids):

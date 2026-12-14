@@ -4,7 +4,8 @@ Decode multiplies a few rows (one per sequence) by every weight matrix, so it is
 weights are stored transposed, [K, N] int8, with one fp32 scale per output column (symmetric, absmax / 127), which
 halves the bytes read per step. Both kernels stream [BK, BN] int8 tiles (contiguous along N, coalesced), convert them
 in registers and apply the column scales once at the end:
-  * M == 1: a GEMV on the CUDA cores (broadcast multiply, reduce over K), fp32 accumulation;
+  * M == 1: a GEMV on the CUDA cores (broadcast multiply, reduce over K), fp32 accumulation. It also takes an
+    unquantized [K, N] fp16 weight: for the output head (N = 248,320) it streams that faster than cuBLAS's GEMV;
   * M > 1: x [BM, BK] @ w [BK, BN] on the tensor cores in fp16 with fp32 accumulation (M padded in registers only).
 """
 import torch
@@ -13,7 +14,9 @@ import triton.language as tl
 
 
 @triton.jit
-def _w8_gemv_kernel(x_ptr, w_ptr, s_ptr, y_ptr, N, K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+def _w8_gemv_kernel(x_ptr, w_ptr, s_ptr, y_ptr, N, K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                    SCALED: tl.constexpr):
+    """y[n] = (sum_k x[k] w[k, n]) * s[n] for one row x; w is int8 (SCALED) or fp16/bf16 (no scales)."""
     n = tl.program_id(0) * BN + tl.arange(0, BN)
     k = tl.arange(0, BK)
     nm = n < N
@@ -23,8 +26,9 @@ def _w8_gemv_kernel(x_ptr, w_ptr, s_ptr, y_ptr, N, K: tl.constexpr, BN: tl.const
         x = tl.load(x_ptr + k0 + k).to(tl.float32)
         w = tl.load(wp + k0 * N, mask=nm[None, :], other=0).to(tl.float32)
         acc += tl.sum(w * x[:, None], axis=0)
-    s = tl.load(s_ptr + n, mask=nm, other=0.0)
-    tl.store(y_ptr + n, (acc * s).to(y_ptr.dtype.element_ty), mask=nm)
+    if SCALED:
+        acc = acc * tl.load(s_ptr + n, mask=nm, other=0.0)
+    tl.store(y_ptr + n, acc.to(y_ptr.dtype.element_ty), mask=nm)
 
 
 @triton.jit
@@ -57,12 +61,13 @@ def quantize(w):
 
 
 # (BN, BK, warps, stages); tools/bench_w8.py sweeps them
-GEMV_CFG = (128, 64, 4, 1)
+GEMV_CFG = (128, 128, 4, 1)
 MM_CFG = (64, 64, 4, 2)
 
 
 def linear_w8(x, q, s, cfg=None):
-    """x [..., K] fp16/bf16, q [K, N] int8, s [N] fp32 -> [..., N] in x's dtype."""
+    """x [..., K] fp16/bf16, q [K, N] int8 with s [N] fp32 scales (or q [K, N] fp16/bf16 with s None, M == 1 only)
+    -> [..., N] in x's dtype."""
     K, N = q.shape
     assert x.shape[-1] == K
     x2 = x.reshape(-1, K).contiguous()
@@ -71,7 +76,8 @@ def linear_w8(x, q, s, cfg=None):
     if M == 1:
         BN, BK, nw, ns = cfg or GEMV_CFG
         assert K % BK == 0
-        _w8_gemv_kernel[(triton.cdiv(N, BN),)](x2, q, s, y, N, K=K, BN=BN, BK=BK, num_warps=nw, num_stages=ns)
+        _w8_gemv_kernel[(triton.cdiv(N, BN),)](x2, q, q if s is None else s, y, N, K=K, BN=BN, BK=BK,
+                                               SCALED=s is not None, num_warps=nw, num_stages=ns)
     else:
         BN, BK, nw, ns = cfg or MM_CFG
         assert K % BK == 0
