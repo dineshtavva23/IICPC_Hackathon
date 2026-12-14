@@ -22,9 +22,9 @@ def _gated_rmsnorm_kernel(x_ptr, z_ptr, w_ptr, y_ptr, N, eps, D: tl.constexpr, B
     tl.store(y_ptr + off, y.to(y_ptr.dtype.element_ty), mask=m)
 
 
-def gated_rmsnorm(x, z, weight, eps):
+def gated_rmsnorm(x, z, weight, eps, bn=None, warps=None):
     N, D = x.shape
     y = torch.empty_like(x)
-    BN = 16
-    _gated_rmsnorm_kernel[(triton.cdiv(N, BN),)](x, z, weight, y, N, eps, D=D, BN=BN, num_warps=4)
+    bn, warps = bn or 16, warps or 4
+    _gated_rmsnorm_kernel[(triton.cdiv(N, bn),)](x, z, weight, y, N, eps, D=D, BN=bn, num_warps=warps)
     return y
