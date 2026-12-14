@@ -1,4 +1,4 @@
-"""Time each gdn_prefill kernel on its own, and the state pass at several pipeline depths (run from
+"""Time each gdn_prefill kernel on its own, and the state pass with o fused into it (run from
 gdn_kernel_challenge/)."""
 import os
 import sys
@@ -48,18 +48,14 @@ for B, T in [(1, 4096), (8, 512)]:
     vn = torch.empty_like(u)
     st = torch.empty(B, H, D, D, device="cuda")
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device="cuda")
-    t_h = ms(lambda: gp._chunk_h_kernel[(D // gp.BV, B * H)](u, w, kd, cd, hst, vn, st, NT, H=H, D=D, BT=gp.BT,
-                                                               BV=gp.BV, LOWP=gp.LOWP, num_warps=gp.SCAN_WARPS,
-                                                               num_stages=1))
+    def h_pass(fuse):
+        return lambda: gp._chunk_h_kernel[(D // gp.BV, B * H)](u, w, kd, cd, hst, vn, st, qd, at, o, T, NT, H=H, D=D,
+                                                                 BT=gp.BT, BV=gp.BV, LOWP=gp.LOWP, FUSE_O=fuse,
+                                                                 num_warps=gp.SCAN_WARPS, num_stages=1)
+    t_h = ms(h_pass(False))
+    t_hf = ms(h_pass(True))
     t_o = ms(lambda: gp._chunk_o_kernel[(NT, B * H, D // gp.BVO)](qd, at, hst, vn, o, T, NT, H=H, D=D, BT=gp.BT,
                                                                     BV=gp.BVO, LOWP=gp.LOWP, num_warps=gp.O_WARPS,
                                                                     num_stages=1))
-    for st_ in (1, 2):
-        try:
-            t2 = ms(lambda: gp._chunk_h_kernel[(D // gp.BV, B * H)](u, w, kd, cd, hst, vn, st, NT, H=H, D=D,
-                                                                      BT=gp.BT, BV=gp.BV, LOWP=gp.LOWP,
-                                                                      num_warps=gp.SCAN_WARPS, num_stages=st_))
-            print(f"  h with num_stages={st_}: {t2:6.3f} ms")
-        except Exception as ex:  # noqa: BLE001
-            print(f"  h with num_stages={st_}: {type(ex).__name__}: {str(ex)[:80]}")
+    print(f"  h with o fused: {t_hf:6.3f} ms")
     print(f"  A {t_a:6.3f}  prep (A+uw) {t_prep:6.3f}  scan (h+o) {t_scan:6.3f}  |  h {t_h:6.3f}  o {t_o:6.3f} ms")
