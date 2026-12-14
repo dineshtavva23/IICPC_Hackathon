@@ -55,6 +55,7 @@ UW_WARPS = 4
 SCAN_WARPS = 8   # h kernel
 BVO = 32
 O_WARPS = 8      # 4 warps spill registers in the fp16 output matmuls on sm_75
+INV_ROWS = 0     # kernel 1 inverse: 0 = 15 matmul steps on 16x16 tiles, 1 = row-by-row substitution
 
 
 @triton.jit
@@ -67,7 +68,8 @@ def _mm(a, b, LOWP: tl.constexpr):
 
 @triton.jit
 def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn_ptr, vec_ptr,
-                    T, NT, scale, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
+                    T, NT, scale, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
+                    INV_ROWS: tl.constexpr):
     i = tl.program_id(0)
     bh = tl.program_id(1)
     bi = bh // H
@@ -132,11 +134,26 @@ def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn
     A10 = tl.load(ib + 16 * BT + q16)
     A11 = tl.load(ib + 16 * BT + 16 + q16)
     eye = (s16[:, None] == s16[None, :]).to(tl.float32)
-    inv00 = eye
-    inv11 = eye
-    for _ in range(15):                                # after step n, local rows <= n are final
-        inv00 = eye - tl.dot(A00, inv00, input_precision="ieee")
-        inv11 = eye - tl.dot(A11, inv11, input_precision="ieee")
+    if INV_ROWS:
+        # forward substitution one row at a time (as in flash-linear-attention's solve_tril): X = inv - I,
+        # X[i] = -A[i] - sum_j A[i, j] X[j]; rows 0 and 1 are already -A. No matmul, so no per-step layout change.
+        X00 = -A00
+        X11 = -A11
+        for row in range(2, 16):
+            a0 = -tl.load(ib + row * BT + s16)
+            a1 = -tl.load(ib + (16 + row) * BT + 16 + s16)
+            a0 = a0 + tl.sum(a0[:, None] * X00, 0)
+            a1 = a1 + tl.sum(a1[:, None] * X11, 0)
+            X00 = tl.where(s16[:, None] == row, a0[None, :], X00)
+            X11 = tl.where(s16[:, None] == row, a1[None, :], X11)
+        inv00 = X00 + eye
+        inv11 = X11 + eye
+    else:
+        inv00 = eye
+        inv11 = eye
+        for _ in range(15):                            # after step n, local rows <= n are final
+            inv00 = eye - tl.dot(A00, inv00, input_precision="ieee")
+            inv11 = eye - tl.dot(A11, inv11, input_precision="ieee")
     inv10 = -tl.dot(inv11, tl.dot(A10, inv00, input_precision="ieee"), input_precision="ieee")
     tl.debug_barrier()
     tl.store(ib + q16, inv00)
@@ -262,7 +279,7 @@ def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=No
     attn = torch.empty(B * H, NT, BT, BT, dtype=sd, device=dev)
     vec = torch.empty(B * H, NT, 4, BT, dtype=torch.float32, device=dev)
     k1 = _chunk_a_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, inv, attn, vec, T, NT, D ** -0.5,
-                                      H=H, D=D, BT=BT, BK=BK, num_warps=aw, num_stages=1)
+                                      H=H, D=D, BT=BT, BK=BK, INV_ROWS=INV_ROWS, num_warps=aw, num_stages=1)
     u = torch.empty(B * H, NT * BT, D, dtype=sd, device=dev)
     w = torch.empty_like(u)
     qd = torch.empty_like(u)
