@@ -13,9 +13,9 @@ Same model as gdnbench/model.py, restructured for speed:
   * Decode attention runs over the whole preallocated cache with a boolean mask of the filled positions, and puts
     the query heads of each KV group in SDPA's query-length dimension (no GQA copy of the cache).
   * Prefill runs in batch slices of at most PREFILL_TOKENS tokens, which bounds activation memory for large B x T.
-  * Batch-1 decode output head (248,320 x 1024, the largest weight read per step): our GEMV (gdn_opt/qlinear.py)
-    over an int8 copy with one fp32 scale per vocabulary row, which reads half the bytes of the fp16 matrix.
-    The layer weights and every other batch size keep fp16.
+  * Batch-1 decode reads int8 weights (gdn_opt/qlinear.py), half the bytes of fp16: the layer matrices with one
+    fp32 scale per 64 inputs per output (split-K GEMV), the output head (248,320 x 1024) with one scale per
+    vocabulary row. Prefill and batched decode keep fp16/bf16.
 """
 import torch
 import torch.nn.functional as F
