@@ -1,6 +1,6 @@
 # Baseline timings: Colab T4
 
-`python evaluate.py --baseline --quick` on 2026-12-12. The setup was a Tesla T4 (sm_75, 15 GB), torch 2.14.1+cu130, Triton 3.8.0 and nvcc 13.0. The run took 163 s. Every check passed and every speedup was 1.00x, as expected for the baseline against itself.
+`python evaluate.py --base[baseline_t4.md](baseline_t4.md)line --quick` on 2026-12-12. The setup was a Tesla T4 (sm_75, 15 GB), torch 2.14.1+cu130, Triton 3.8.0 and nvcc 13.0. The run took 163 s. Every check passed and every speedup was 1.00x, as expected for the baseline against itself.
 
 A T4 has no bf16 tensor cores, so these numbers are only a local reference. The scoring GPU has not been announced.
 
@@ -234,3 +234,40 @@ Kept: int8 head for batch-1 decode.
 
 `python profile_slots.py my_submission` (our kernels in the reference model): slot share 10.5% / 8.6% / 30.0% / 10.3%
 for the four scenarios, i.e. in the reference model the kernels are not the bottleneck; the Backbone is.
+
+## Prefill kernels and strided inputs (T4, Colab, 2026-12-15)
+
+Per-kernel profile of gdn_prefill at 1x16384 (tools/prof_prefill.py): state pass 46%, output 21%, kernel A 21%, uw 12%.
+Kernel A ran at 42 GB/s: its 14-step substitution loop is bound by cross-warp reductions, not memory.
+
+In-process A/B (tools/ab_prefill.py, vs ae953ab; four shapes 1x4096 / 4x2048 / 8x512 / 1x16384):
+
+| change | new/old |
+|---|---|
+| kernel A with 1 warp (A_WARPS=1) | 0.930-0.940 (kept) |
+| + accumulating state-pass matmuls (tl.dot acc=, w stored negated) | 0.923-0.954 (kept) |
+| unrolled substitution loop / rows read from registers | 0.93-0.97 (no gain, dropped) |
+| state pass with full 128-wide K (one tile, 2 dots) | 1.39-1.54 (dropped) |
+| output kernel with full 128-wide K | 0.92-0.96, = default (dropped) |
+| state pass BV=16 (2x programs), any warps | 1.08-1.20 (dropped; the pass is throughput-bound, B=1 x 4096 and B=8 x 512 take the same time) |
+| fewer warps in uw / state pass, BK=16/64, BV=64 | 1.0-4.0 (dropped) |
+
+Backbone prefill profile (1x4096, 355 ms GPU): attention (SDPA mem-efficient, head_dim 256) 55 ms; gdn_prefill
+109 ms; cuBLAS GEMMs ~130 ms; 96 elementwise copies 17 ms, mostly .contiguous() splits of the fused GDN projection.
+- Blocked cuBLAS causal attention (q-blocks, causal key skipping): 8.7 ms vs SDPA 7.8 ms at 1x4096, slower at every
+  shape; dropped.
+- Kernels now read the fused projection output as strided views (conv1d prefill/decode, gdn_prefill a/b, gdn_decode
+  a/b, gated_rmsnorm z): the split copies are gone.
+
+Quick evaluation at b0503a9: all kernels correct; e2e top-1 1.0000, KL 5.05e-4.
+
+| | before (50e603d) | now |
+|---|---|---|
+| gdn_prefill | 3.97x | 4.59x |
+| prefill_b1_t4096 | 399.9 ms, 6.60x | 360.7 ms, 6.92x |
+| prefill_b8_t512 | 344.4 ms, 6.71x | 316.6 ms, 7.03x |
+| decode_b1_ctx512 | 6.99 ms, 6.02x | 7.02 ms, 6.16x |
+| decode_b32_ctx256 | 14.04 ms, 6.86x | 13.86 ms, 7.05x |
+| end-to-end geomean | 6.54x | 6.78x |
+
+stress_backbone.py: ALL OK, peak 7.09 GiB.
