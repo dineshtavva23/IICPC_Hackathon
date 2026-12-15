@@ -31,9 +31,8 @@ state h_i, then does
     vn = u - w S,   S = e^(gc_last) S + kd^T vn
 and finally writes S in fp32. Only the recurrence is inside the sequential loop.
 
-Kernel 4, _chunk_o (parallel over chunks and heads): o = qd h_i + attn vn, written in the input dtype. One program
-loops over the four 32-wide value slices, so qd and attn are loaded once per chunk instead of once per slice
-(7-11% faster overall than one program per slice; a single 128-wide slice spills registers and is 3x slower).
+Kernel 4, _chunk_o (parallel over chunks, heads and 64-wide value slices): o = qd h_i + attn vn, written in the
+input dtype, as one chain of accumulating matmuls into a single fp32 tile, 32 key dimensions at a time.
 (Splitting the state pass from the output pass follows flash-linear-attention's chunk_fwd_h / chunk_fwd_o.)
 
 Precision: kernel 1 is entirely fp32 (IEEE): k k^T, q k^T and the inverse. With LOWP=True the matmuls of kernels 2
@@ -59,15 +58,9 @@ BV = 32         # value-dimension slice per state-pass program
 A_WARPS = 1      # kernel 1's substitution loop reduces across the program: one warp avoids cross-warp exchanges
 UW_WARPS = 4
 SCAN_WARPS = 8   # h kernel
-BVO = 32
+BVO = 64         # value-dimension slice per output program
+O_BK = 32        # key-dimension step of the output kernel's accumulation loop
 O_WARPS = 4
-O_NV = 4         # value slices per output program: qd and attn are loaded once per chunk, not once per slice
-O_IMPL = 1       # experiment: 2 = K-looped output kernel (_chunk_o2) with O2_BV-wide value slices
-O2_BV = 64
-GRAM = 0         # experiment: Gram matrices in kernel 1: 0 = fp32 IEEE (CUDA cores), 3 = three fp16 tensor-core
-                 # products of a hi/lo split (~fp32 accuracy), 1 = one fp16 product
-O2_BK = 32
-O2_WARPS = 4
 
 
 @triton.jit
@@ -79,32 +72,8 @@ def _mm(a, b, LOWP: tl.constexpr):
 
 
 @triton.jit
-def _gram(a, b, GRAM: tl.constexpr):
-    """a @ b^T for fp32 tiles. GRAM 0: IEEE fp32. GRAM 3: split x = hi + lo with hi = fp16(x), lo = fp16(x - hi) and
-    sum hi hi + hi lo + lo hi on the fp16 tensor cores (the lo lo term is below fp32 rounding). Inputs are scaled by
-    2^6 first (exact) so lo stays in fp16's normal range for unit-norm rows. GRAM 1: a single fp16 product."""
-    if GRAM == 0:
-        return tl.dot(a, tl.trans(b), input_precision="ieee")
-    elif GRAM == 1:
-        return tl.dot(a.to(tl.float16), tl.trans(b.to(tl.float16)), out_dtype=tl.float32)
-    else:
-        a = a * 64.0
-        b = b * 64.0
-        ah = a.to(tl.float16)
-        bh = b.to(tl.float16)
-        al = (a - ah.to(tl.float32)).to(tl.float16)
-        bl = (b - bh.to(tl.float32)).to(tl.float16)
-        bht = tl.trans(bh)
-        acc = tl.dot(al, bht, out_dtype=tl.float32)
-        acc = tl.dot(ah, tl.trans(bl), acc=acc, out_dtype=tl.float32)
-        acc = tl.dot(ah, bht, acc=acc, out_dtype=tl.float32)
-        return acc * (1.0 / 4096.0)
-
-
-@triton.jit
 def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn_ptr, vec_ptr,
-                    T, NT, scale, sab, sat, sbb, sbt, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
-                    GRAM: tl.constexpr):
+                    T, NT, scale, sab, sat, sbb, sbt, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
     i = tl.program_id(0)
     bh = tl.program_id(1)
     bi = bh // H
@@ -133,8 +102,8 @@ def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn
     for c in range(0, D, BK):                          # pass 2: Gram matrices of the normalized q, k
         ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32) * rk[:, None]
         qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32) * rq[:, None]
-        kk += _gram(ks, ks, GRAM)
-        qk += _gram(qs, ks, GRAM)
+        kk += tl.dot(ks, tl.trans(ks), input_precision="ieee")
+        qk += tl.dot(qs, tl.trans(ks), input_precision="ieee")
 
     ia = bi.to(tl.int64) * sab + t * sat + h          # a and b may be strided views: (batch, token) strides
     ib_ = bi.to(tl.int64) * sbb + t * sbt + h
@@ -294,40 +263,10 @@ def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, NT,
 
 @triton.jit
 def _chunk_o_kernel(qd_ptr, attn_ptr, h_ptr, vn_ptr, o_ptr, T, NT,
-                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, LOWP: tl.constexpr,
-                    NV: tl.constexpr):
-    """Parallel over chunks: o_i = qd_i h_i + attn_i vn_i. Each program covers NV consecutive BV-wide value slices,
-    loading the chunk's qd and attn tiles once for all of them."""
-    i = tl.program_id(0)
-    bh = tl.program_id(1)
-    pid_v = tl.program_id(2)
-    bi = bh // H
-    h = bh % H
-    DH: tl.constexpr = D // 2
-    r = tl.arange(0, BT)
-    dh = tl.arange(0, DH)
-    cbi = bh.to(tl.int64) * NT + i
-    cb = cbi * BT * D
-    hc = cbi * D * D
-    qd0 = tl.load(qd_ptr + cb + r[:, None] * D + dh[None, :])
-    qd1 = tl.load(qd_ptr + cb + DH + r[:, None] * D + dh[None, :])
-    at = tl.load(attn_ptr + cbi * BT * BT + r[:, None] * BT + r[None, :])
-    t = i * BT + r
-    ob = o_ptr + (bi.to(tl.int64) * T * H + h) * D
-    for j in range(NV):
-        dv = (pid_v * NV + j) * BV + tl.arange(0, BV)
-        h0 = tl.load(h_ptr + hc + dh[:, None] * D + dv[None, :])
-        h1 = tl.load(h_ptr + hc + DH * D + dh[:, None] * D + dv[None, :])
-        vn = tl.load(vn_ptr + cb + r[:, None] * D + dv[None, :])
-        o = _mm(qd0, h0, LOWP) + _mm(qd1, h1, LOWP) + _mm(at, vn, LOWP)
-        tl.store(ob + (t * H * D)[:, None] + dv[None, :], o.to(o_ptr.dtype.element_ty), mask=(t < T)[:, None])
-
-
-@triton.jit
-def _chunk_o2_kernel(qd_ptr, attn_ptr, h_ptr, vn_ptr, o_ptr, T, NT,
                      H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, BK: tl.constexpr):
-    """o_i[:, slice] = sum over BK-wide key blocks of qd_i[:, kb] h_i[kb, slice], + attn_i vn_i[:, slice]: one fp32
-    accumulator tile, small operand tiles (no spills)."""
+    """Parallel over chunks and BV-wide value slices: o_i = qd_i h_i + attn_i vn_i as one chain of accumulating
+    fp16 tensor-core matmuls into a single fp32 [BT, BV] tile, stepping over the key dimension BK at a time, so only
+    small operand tiles are live (no register spills)."""
     i = tl.program_id(0)
     bh = tl.program_id(1)
     pid_v = tl.program_id(2)
@@ -365,7 +304,7 @@ def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=No
     vec = torch.empty(B * H, NT, 4, BT, dtype=torch.float32, device=dev)
     k1 = _chunk_a_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, inv, attn, vec, T, NT, D ** -0.5,
                                       a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                                      H=H, D=D, BT=BT, BK=BK, GRAM=GRAM, num_warps=aw, num_stages=1)
+                                      H=H, D=D, BT=BT, BK=BK, num_warps=aw, num_stages=1)
     u = torch.empty(B * H, NT * BT, D, dtype=sd, device=dev)
     w = torch.empty_like(u)
     qd = torch.empty_like(u)
@@ -391,12 +330,8 @@ def _scan(qkv, H, parts, lowp=LOWP, bv=BV, sw=SCAN_WARPS, info=None, bvo=BVO, ow
     k1 = _chunk_h_kernel[(D // bv, B * H)](u, w, kd, cd, hst, vn, state, NT,
                                            H=H, D=D, BT=BT, BV=bv, num_warps=sw, num_stages=1)
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
-    if O_IMPL == 2:
-        k2 = _chunk_o2_kernel[(NT, B * H, D // O2_BV)](qd, attn, hst, vn, o, T, NT, H=H, D=D, BT=BT, BV=O2_BV,
-                                                       BK=O2_BK, num_warps=O2_WARPS, num_stages=1)
-    else:
-        k2 = _chunk_o_kernel[(NT, B * H, D // (bvo * O_NV))](qd, attn, hst, vn, o, T, NT, H=H, D=D, BT=BT, BV=bvo,
-                                                             LOWP=lowp, NV=O_NV, num_warps=ow, num_stages=1)
+    k2 = _chunk_o_kernel[(NT, B * H, D // bvo)](qd, attn, hst, vn, o, T, NT, H=H, D=D, BT=BT, BV=bvo, BK=O_BK,
+                                                num_warps=ow, num_stages=1)
     if info is not None:
         info["h"] = (k1.n_regs, k1.n_spills)
         info["o"] = (k2.n_regs, k2.n_spills)
