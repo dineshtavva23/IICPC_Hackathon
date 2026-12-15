@@ -39,8 +39,9 @@ Precision: kernel 1 is entirely fp32 (IEEE): k k^T, q k^T and the inverse. With 
 and 3 take fp16 inputs and accumulate in fp32 (the T4 has fp16 tensor cores but no fp32/tf32 ones), and the scratch
 tensors are fp16; the state S itself always stays fp32.
 
-Registers: kernel 1 streams q and k through in BK-column slices (one pass for the norms, one for the Gram matrices
-k k^T and q k^T), so it never holds whole 32x128 tiles; holding them made it spill heavily on sm_75.
+Registers: kernel 1 streams q and k through once, in BK-column slices, accumulating the squared norms and the raw
+Gram matrices k k^T and q k^T together; the Gram matrices of the normalized vectors are those scaled by
+rk_i rk_j (and rq_i rk_j). It never holds whole 32x128 tiles.
 
 Addressing: per-program bases are int64 scalars, per-element tile offsets are int32 (fewer registers).
 """
@@ -57,7 +58,6 @@ BK = 32         # column slice width for the Gram matrices in kernel 1
 BV = 32         # value-dimension slice per state-pass program
 A_WARPS = 1      # kernel 1's substitution loop reduces across the program: one warp avoids cross-warp exchanges
 UW_WARPS = 4
-A_ONEPASS = 1    # experiment: 1 = kernel 1 reads q and k once (raw Gram matrices, rescaled by the norms afterwards)
 SCAN_WARPS = 8   # h kernel
 BVO = 64         # value-dimension slice per output program
 O_BK = 32        # key-dimension step of the output kernel's accumulation loop
@@ -74,8 +74,7 @@ def _mm(a, b, LOWP: tl.constexpr):
 
 @triton.jit
 def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn_ptr, vec_ptr,
-                    T, NT, scale, sab, sat, sbb, sbt, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
-                    ONEPASS: tl.constexpr):
+                    T, NT, scale, sab, sat, sbb, sbt, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
     i = tl.program_id(0)
     bh = tl.program_id(1)
     bi = bh // H
@@ -94,31 +93,17 @@ def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn
     sq_k = tl.zeros([BT], dtype=tl.float32)
     kk = tl.zeros([BT, BT], dtype=tl.float32)
     qk = tl.zeros([BT, BT], dtype=tl.float32)
-    if ONEPASS:
-        for c in range(0, D, BK):                      # one pass: squared norms and Gram matrices of the raw q, k
-            qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32)
-            ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32)
-            sq_q += tl.sum(qs * qs, axis=1)
-            sq_k += tl.sum(ks * ks, axis=1)
-            kk += tl.dot(ks, tl.trans(ks), input_precision="ieee")
-            qk += tl.dot(qs, tl.trans(ks), input_precision="ieee")
-        rq = tl.rsqrt(sq_q + 1e-6) * scale
-        rk = tl.rsqrt(sq_k + 1e-6)
-        kk = kk * rk[:, None] * rk[None, :]            # Gram of the normalized vectors
-        qk = qk * rq[:, None] * rk[None, :]
-    else:
-        for c in range(0, D, BK):                      # pass 1: squared norms
-            qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32)
-            ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32)
-            sq_q += tl.sum(qs * qs, axis=1)
-            sq_k += tl.sum(ks * ks, axis=1)
-        rq = tl.rsqrt(sq_q + 1e-6) * scale
-        rk = tl.rsqrt(sq_k + 1e-6)
-        for c in range(0, D, BK):                      # pass 2: Gram matrices of the normalized q, k
-            ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32) * rk[:, None]
-            qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32) * rq[:, None]
-            kk += tl.dot(ks, tl.trans(ks), input_precision="ieee")
-            qk += tl.dot(qs, tl.trans(ks), input_precision="ieee")
+    for c in range(0, D, BK):                          # one pass: squared norms and Gram matrices of the raw q, k
+        qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32)
+        ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32)
+        sq_q += tl.sum(qs * qs, axis=1)
+        sq_k += tl.sum(ks * ks, axis=1)
+        kk += tl.dot(ks, tl.trans(ks), input_precision="ieee")
+        qk += tl.dot(qs, tl.trans(ks), input_precision="ieee")
+    rq = tl.rsqrt(sq_q + 1e-6) * scale
+    rk = tl.rsqrt(sq_k + 1e-6)
+    kk = kk * rk[:, None] * rk[None, :]                # Gram matrices of the normalized vectors
+    qk = qk * rq[:, None] * rk[None, :]
 
     ia = bi.to(tl.int64) * sab + t * sat + h          # a and b may be strided views: (batch, token) strides
     ib_ = bi.to(tl.int64) * sbb + t * sbt + h
@@ -319,7 +304,7 @@ def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=No
     vec = torch.empty(B * H, NT, 4, BT, dtype=torch.float32, device=dev)
     k1 = _chunk_a_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, inv, attn, vec, T, NT, D ** -0.5,
                                       a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                                      H=H, D=D, BT=BT, BK=BK, ONEPASS=A_ONEPASS, num_warps=aw, num_stages=1)
+                                      H=H, D=D, BT=BT, BK=BK, num_warps=aw, num_stages=1)
     u = torch.empty(B * H, NT * BT, D, dtype=sd, device=dev)
     w = torch.empty_like(u)
     qd = torch.empty_like(u)

@@ -16,8 +16,10 @@ vn = u - w S      o = (q e^gc) S + attn vn       S <- e^(gc_last) S + (k e^(gc_l
 <h2>How the work is divided (four launches)</h2>
 <table>
 <tr><th>kernel</th><th>grid / warps</th><th>work per program</th></tr>
-<tr><td>1 &nbsp;A</td><td>(T/32, B&middot;H) / 1</td><td>l2 norms of q and k; g, beta, gc; the Gram matrices k k<sup>T</sup> and
-q k<sup>T</sup>, streamed in 32-column slices so no 32&times;128 tile is held whole; then M = (I+A)<sup>-1</sup>.
+<tr><td>1 &nbsp;A</td><td>(T/32, B&middot;H) / 1</td><td>One pass over q and k in 32-column slices accumulates their squared
+norms and raw Gram matrices k k<sup>T</sup>, q k<sup>T</sup>, later scaled by the inverse norms
+(rk<sub>i</sub>rk<sub>j</sub>): q and k are read once. Then g, beta, gc and
+M = (I+A)<sup>-1</sup>.
 A is block lower triangular in 16&times;16 blocks: the two diagonal blocks are inverted by <i>forward substitution</i>,
 one row per step (a broadcast multiply and a reduction, with the two chains interleaved), and the off-diagonal block is
 &minus;M<sub>11</sub>A<sub>10</sub>M<sub>00</sub>. One warp, because every step reduces across the tile.</td></tr>
@@ -27,11 +29,10 @@ tensor-core matmuls with M.</td></tr>
 <tr><td>3 &nbsp;state</td><td>(D/32, B&middot;H) / 8</td><td>The only sequential part. A [128 &times; 32] value slice of S
 stays <b>in registers for the whole sequence</b> (fp32). Per chunk it stores the starting state, then
 <code>vn = u + (&minus;w)S</code> and <code>S = e<sup>gc_last</sup>S + kd<sup>T</sup>vn</code>, each a
-single accumulating tensor-core matmul. The next chunk's w, kd, u and decay are prefetched at the top of each step, so
-their memory latency overlaps the current step's dependent matmuls.</td></tr>
-<tr><td>4 &nbsp;o</td><td>(T/32, B&middot;H) / 4</td><td>Fully parallel: <code>o = qd&middot;h + attn&middot;vn</code>. One
-program loops over the four 32-wide value slices, so its qd and attn tiles are loaded once per chunk, not once per
-slice.</td></tr>
+single accumulating tensor-core matmul. The next chunk's inputs are prefetched one step ahead, hiding their latency.</td></tr>
+<tr><td>4 &nbsp;o</td><td>(T/32, B&middot;H, 2) / 4</td><td>Fully parallel: <code>o = qd&middot;h + attn&middot;vn</code> for a
+64-wide value slice, as one chain of accumulating tensor-core matmuls into a single fp32 [32 &times; 64] tile, 32 key
+dimensions per step: only small operand tiles are live, so it needs no register spills.</td></tr>
 </table>
 
 <h2>Data movement and precision</h2>
@@ -47,9 +48,9 @@ back once, with coalesced row-major <code>[token, dim]</code> tiles. Only the re
 <h2>Measured speedups</h2>
 <table>
 <tr><th>B &times; T</th><th class="n">baseline</th><th class="n">ours</th><th class="n">speedup</th></tr>
-<tr><td>1 &times; 4096</td><td class="n">23.70 ms</td><td class="n">4.72 ms</td><td class="n"><b>5.0x</b></td></tr>
-<tr><td>4 &times; 2048</td><td class="n">36.56 ms</td><td class="n">10.40 ms</td><td class="n"><b>3.5x</b></td></tr>
-<tr><td>1 &times; 16384</td><td class="n">101.48 ms</td><td class="n">18.58 ms</td><td class="n"><b>5.5x</b></td></tr>
+<tr><td>1 &times; 4096</td><td class="n">23.16 ms</td><td class="n">4.51 ms</td><td class="n"><b>5.1x</b></td></tr>
+<tr><td>4 &times; 2048</td><td class="n">35.46 ms</td><td class="n">9.04 ms</td><td class="n"><b>3.9x</b></td></tr>
+<tr><td>1 &times; 16384</td><td class="n">97.86 ms</td><td class="n">17.34 ms</td><td class="n"><b>5.6x</b></td></tr>
 </table>
 <p class="small">Handout <code>evaluate.py</code> (development timing), Tesla T4 (sm_75), torch 2.14.1, Triton 3.8.0.
 Correctness: 10/10 cases pass (relative L2 error of o about 1e-3 against the fp32 reference).</p>
