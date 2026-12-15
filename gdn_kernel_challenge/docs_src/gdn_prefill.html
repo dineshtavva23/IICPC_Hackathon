@@ -48,9 +48,9 @@ back once, with coalesced row-major <code>[token, dim]</code> tiles. Only the re
 <h2>Measured speedups</h2>
 <table>
 <tr><th>B &times; T</th><th class="n">baseline</th><th class="n">ours</th><th class="n">speedup</th></tr>
-<tr><td>1 &times; 4096</td><td class="n">23.16 ms</td><td class="n">4.51 ms</td><td class="n"><b>5.1x</b></td></tr>
-<tr><td>4 &times; 2048</td><td class="n">35.46 ms</td><td class="n">9.04 ms</td><td class="n"><b>3.9x</b></td></tr>
-<tr><td>1 &times; 16384</td><td class="n">97.86 ms</td><td class="n">17.34 ms</td><td class="n"><b>5.6x</b></td></tr>
+<tr><td>1 &times; 4096</td><td class="n">21.88 ms</td><td class="n">4.39 ms</td><td class="n"><b>5.0x</b></td></tr>
+<tr><td>4 &times; 2048</td><td class="n">35.48 ms</td><td class="n">9.15 ms</td><td class="n"><b>3.9x</b></td></tr>
+<tr><td>1 &times; 16384</td><td class="n">108.86 ms</td><td class="n">16.76 ms</td><td class="n"><b>6.5x</b></td></tr>
 </table>
 <p class="small">Handout <code>evaluate.py</code> (development timing), Tesla T4 (sm_75), torch 2.14.1, Triton 3.8.0.
 Correctness: 10/10 cases pass (relative L2 error of o about 1e-3 against the fp32 reference).</p>
