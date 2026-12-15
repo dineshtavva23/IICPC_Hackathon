@@ -38,7 +38,7 @@ for B, T in [(1, 4096), (8, 512)]:
     vec = torch.empty(B * H, NT, 4, gp.BT, device="cuda")
     print(f"B={B} T={T}")
     t_a = ms(lambda: gp._chunk_a_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, inv, attn, vec, T, NT,
-                                                     D ** -0.5, H=H, D=D, BT=gp.BT, BK=gp.BK,,
+                                                     D ** -0.5, H=H, D=D, BT=gp.BT, BK=gp.BK,
                                                      num_warps=gp.A_WARPS, num_stages=1))
     parts = gp._prep(qkv, a, b, A_log, dt_bias)
     t_prep = ms(lambda: gp._prep(qkv, a, b, A_log, dt_bias))
