@@ -271,3 +271,13 @@ Quick evaluation at b0503a9: all kernels correct; e2e top-1 1.0000, KL 5.05e-4.
 | end-to-end geomean | 6.54x | 6.78x |
 
 stress_backbone.py: ALL OK, peak 7.09 GiB.
+
+## Grouped int8 weights for the batch-1 decode step (a710c7f)
+
+qlinear.linear_w8g: int8 weights with one fp32 scale per 64 inputs per output, split along K so narrow outputs still
+fill the GPU (atomic fp32 partial sums). Used only when B == 1 (decode); prefill and batched decode stay fp16.
+- Isolated, eager (tools/bench_w8.py): slower than cuBLAS fp16 per call (sum of 6 shapes 511-657 us vs 270 us): launch
+  and atomics dominate outside a graph. Weight error 5.7-6.2e-3 relative.
+- End to end, inside the decode CUDA graph: decode_b1_ctx512 7.02 -> 5.38 ms (6.16x -> 9.00x). Other scenarios unchanged.
+- Accuracy: default set top-1 0.9994 (1 mismatch), KL 5.37e-4; batch-1 stress set top-1 0.9957, KL 6.92e-4
+  (fp16 path: 0.9992). Limits 0.98 and 1e-2.
