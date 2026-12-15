@@ -1,0 +1,56 @@
+<h1>conv1d_decode</h1>
+<div class="sub">One decode step of the causal depthwise convolution (K = 4) + SiLU, updating the cache in place, in one
+Triton kernel &middot; <code>my_submission/gdn_opt/conv.py</code></div>
+
+<h2>What it computes</h2>
+<p>For one new token per sequence, <code>x [B, C]</code> (bf16, C = 6144), the cache <code>conv_state [B, C, K]</code>
+holding the last K inputs of every channel, and <code>weight [C, K]</code>:</p>
+<pre>window       = (conv_state[b, c, 1], ..., conv_state[b, c, K-1], x[b, c])     shift in the new input
+y[b, c]      = silu( sum_j weight[c, j] * window[j] )
+conv_state[b, c, :] = window                                                  written back in place</pre>
+<p>It works for any B and C; K is a compile-time constant.</p>
+
+<h2>How the work is divided</h2>
+<ul>
+<li><b>Grid</b> <code>(C/128, B)</code>: one program per block of <b>128 channels</b> of one sequence, with
+<b>1 warp</b>: 32 threads, 4 channels per thread. That gives 48 programs per sequence (48 at B = 1, 12,288 at
+B = 256).</li>
+<li><b>Fused:</b> the shift, the dot product, the SiLU and the cache update are one launch. The baseline does these
+as separate PyTorch ops (roll/cat, multiply, sum, SiLU, copy), each a separate kernel and memory pass.</li>
+</ul>
+
+<h2>Data movement and precision</h2>
+<ul>
+<li><b>Tile access instead of strided scalars:</b> in <code>conv_state [B, C, K]</code> a channel's K taps are
+contiguous, so a block's whole window is one contiguous <code>[128, 4]</code> tile (1 KB in bf16). The kernel reads it
+as one tile at offset <code>+1</code>. That already <i>is</i> the shifted window: element j holds old tap
+j + 1, and the last column is replaced by <code>x</code> in registers. The window is then written back as one tile.
+Every byte of the state is read once and written once, coalesced.</li>
+<li><b>In-place safety:</b> a barrier separates the read of all old taps from the overwrite, so the shifted read can
+never see a value this program has already stored.</li>
+<li><b>Precision:</b> the products, the sum and the SiLU are fp32. <code>y</code> is rounded to bf16 at the store, and
+the state keeps its input bits exactly.</li>
+<li><b>Strided input:</b> <code>x</code> may be a view with any row stride, which the backbone uses to read the fused
+projection output directly.</li>
+</ul>
+
+<h2>Measured speedups</h2>
+<table>
+<tr><th>B</th><th class="n">baseline</th><th class="n">ours</th><th class="n">speedup</th><th class="n">effective bandwidth</th></tr>
+<tr><td>1</td><td class="n">26.8 &micro;s</td><td class="n">5.5 &micro;s</td><td class="n"><b>4.9x</b></td><td class="n">(launch bound)</td></tr>
+<tr><td>32</td><td class="n">123.5 &micro;s</td><td class="n">20.5 &micro;s</td><td class="n"><b>6.0x</b></td><td class="n">192 GB/s</td></tr>
+<tr><td>256</td><td class="n">1107 &micro;s</td><td class="n">133 &micro;s</td><td class="n"><b>8.3x</b></td><td class="n">236 GB/s</td></tr>
+</table>
+<p class="small">Handout <code>evaluate.py</code> (development timing), Tesla T4 (sm_75, 320 GB/s peak), torch 2.14.1,
+Triton 3.8.0. Bandwidth = (x + state read + state written + y) / time. Correctness: 11/11 cases pass.</p>
+
+<h2>Why it is fast, and what limits it now</h2>
+<p>All the work fits in one pass over memory, with contiguous tile accesses instead of K strided element accesses
+per channel. One warp per 128 channels gives many small independent programs, which keeps enough requests in flight
+at small batch sizes. At B = 256 the kernel moves the state at about 75% of peak bandwidth and is <b>memory
+bound</b>. At B = 1 the whole step moves only about 120 KB and takes 5.5 &micro;s: it is bound by <b>kernel launch
+and DRAM latency</b>, not bandwidth. In the backbone this cost is reduced further by replaying the decode step as a
+CUDA graph.</p>
+
+<div class="credit"><b>Own work and libraries.</b> The kernel is our own code, written in Triton (OpenAI). Its
+interface and reference semantics are the handout's. No code is taken from other projects.</div>

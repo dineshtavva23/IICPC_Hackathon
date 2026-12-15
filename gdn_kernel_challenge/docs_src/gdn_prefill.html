@@ -1,0 +1,67 @@
+<h1>gdn_prefill</h1>
+<div class="sub">Gated DeltaNet over a whole prompt: the chunkwise (WY / UT-transform) algorithm in four Triton kernels
+&middot; <code>my_submission/gdn_opt/gdn_prefill.py</code></div>
+
+<h2>What it computes</h2>
+<p>The recurrence of <code>gdn_decode</code> applied token by token, for <code>qkv [B, T, 3HD]</code> and
+<code>a, b [B, T, H]</code> (bf16, H = 16, D = 128). It returns <code>o [B, T, H, D]</code> (bf16) and the final
+state (fp32). Instead of T sequential rank-1 updates, the sequence is cut into chunks of <b>32 tokens</b>. Within a
+chunk, with cumulative log-decay <code>gc</code>, everything except a small triangular solve is matrix products
+(tensor cores). Only one state update per chunk is sequential:</p>
+<pre>A = strict_lower(beta_i k_i.k_j e^(gc_i-gc_j))    M = (I + A)^-1    attn = lower(q_i.k_j e^(gc_i-gc_j))
+u = M (beta v)    w = M (beta k e^gc)            per chunk, from its starting state S:
+vn = u - w S      o = (q e^gc) S + attn vn       S <- e^(gc_last) S + (k e^(gc_last-gc))^T vn</pre>
+<p>It works for any B and T; the zero-padded tail of the last chunk contributes nothing.</p>
+
+<h2>How the work is divided (four launches)</h2>
+<table>
+<tr><th>kernel</th><th>grid / warps</th><th>work per program</th></tr>
+<tr><td>1 &nbsp;A</td><td>(T/32, B&middot;H) / 1</td><td>l2 norms of q and k; g, beta, gc; the Gram matrices k k<sup>T</sup> and
+q k<sup>T</sup>, streamed in 32-column slices so no 32&times;128 tile is held whole; then M = (I+A)<sup>-1</sup>.
+A is block lower triangular in 16&times;16 blocks: the two diagonal blocks are inverted by <i>forward substitution</i>,
+one row per step (a broadcast multiply and a reduction, with the two chains interleaved), and the off-diagonal block is
+&minus;M<sub>11</sub>A<sub>10</sub>M<sub>00</sub>. One warp, because every step reduces across the tile.</td></tr>
+<tr><td>2 &nbsp;uw</td><td>(T/32, B&middot;H, 2) / 4</td><td>u, w (stored negated), q e<sup>gc</sup>,
+k e<sup>gc_last&minus;gc</sup> for one 64-wide half of the head dimension: four 32&times;64 tiles, two of them
+tensor-core matmuls with M.</td></tr>
+<tr><td>3 &nbsp;state</td><td>(D/32, B&middot;H) / 8</td><td>The only sequential part. A [128 &times; 32] value slice of S
+stays <b>in registers for the whole sequence</b> (fp32). Per chunk it stores the starting state, then
+<code>vn = u + (&minus;w)S</code> and <code>S = e<sup>gc_last</sup>S + kd<sup>T</sup>vn</code>, each a
+single accumulating tensor-core matmul. The next chunk's w, kd, u and decay are prefetched at the top of each step, so
+their memory latency overlaps the current step's dependent matmuls.</td></tr>
+<tr><td>4 &nbsp;o</td><td>(T/32, B&middot;H) / 4</td><td>Fully parallel: <code>o = qd&middot;h + attn&middot;vn</code>. One
+program loops over the four 32-wide value slices, so its qd and attn tiles are loaded once per chunk, not once per
+slice.</td></tr>
+</table>
+
+<h2>Data movement and precision</h2>
+<ul>
+<li>Kernel 1 is <b>entirely fp32</b>, with IEEE fp32 matmuls (<code>input_precision="ieee"</code>): the norms, the Gram
+matrices and the inverse, where the substitution is sensitive to rounding. The matmuls in kernels 2 to 4 take
+<b>fp16 inputs with fp32 accumulation</b>, because the T4 has fp16 tensor cores but none for fp32 or bf16. The
+running state S stays fp32 in registers throughout, and <code>o</code> is rounded to bf16 once.</li>
+<li>Intermediates between kernels (u, w, qd, kd, vn, attn and the per-chunk states) are stored once in fp16 and read
+back once, with coalesced row-major <code>[token, dim]</code> tiles. Only the recurrence itself is inside the sequential loop.</li>
+</ul>
+
+<h2>Measured speedups</h2>
+<table>
+<tr><th>B &times; T</th><th class="n">baseline</th><th class="n">ours</th><th class="n">speedup</th></tr>
+<tr><td>1 &times; 4096</td><td class="n">23.70 ms</td><td class="n">4.72 ms</td><td class="n"><b>5.0x</b></td></tr>
+<tr><td>4 &times; 2048</td><td class="n">36.56 ms</td><td class="n">10.40 ms</td><td class="n"><b>3.5x</b></td></tr>
+<tr><td>1 &times; 16384</td><td class="n">101.48 ms</td><td class="n">18.58 ms</td><td class="n"><b>5.5x</b></td></tr>
+</table>
+<p class="small">Handout <code>evaluate.py</code> (development timing), Tesla T4 (sm_75), torch 2.14.1, Triton 3.8.0.
+Correctness: 10/10 cases pass (relative L2 error of o about 1e-3 against the fp32 reference).</p>
+
+<h2>What limits it now</h2>
+<p>The sequential state pass takes about half the time. It has only 4&middot;B&middot;H independent programs, which
+is 64 at B = 1 for the T4's 40 SMs, and each step is a chain of dependent 32&times;64&times;32 matmuls. Kernel 1's
+row-by-row substitution is latency-bound. On sm_75 the tile sizes are bounded by registers (255 per thread).</p>
+
+<div class="credit"><b>Own work and libraries.</b> All four kernels are our own Triton (OpenAI) code. The chunkwise WY
+algorithm is from Yang et&nbsp;al., <i>Parallelizing Linear Transformers with the Delta Rule over Sequence Length</i>
+(NeurIPS 2024) and <i>Gated Delta Networks</i> (ICLR 2025). Two design ideas follow the open-source
+<i>flash-linear-attention</i> library, re-implemented by us with no code copied: the split into a state pass and an
+output pass (its <code>chunk_fwd_h</code> / <code>chunk_fwd_o</code>), and the row-wise forward-substitution inverse
+on 16&times;16 blocks (its <code>solve_tril</code>).</div>

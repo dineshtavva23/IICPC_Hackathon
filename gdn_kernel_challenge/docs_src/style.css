@@ -1,0 +1,19 @@
+@page { size: A4; margin: 13mm 14mm 12mm 14mm; }
+body { font-family: "DejaVu Sans", Arial, sans-serif; font-size: 8.9pt; line-height: 1.38; color: #1d1d1f; margin: 0; }
+h1 { font-size: 15pt; margin: 0 0 1pt 0; color: #102a43; }
+.sub { color: #486581; font-size: 8.6pt; margin: 0 0 6pt 0; border-bottom: 1.5px solid #9fb3c8; padding-bottom: 4pt; }
+h2 { font-size: 10pt; color: #243b53; margin: 7pt 0 2.5pt 0; }
+p { margin: 2pt 0 4pt 0; }
+ul { margin: 1pt 0 4pt 0; padding-left: 13pt; }
+li { margin: 1pt 0; }
+code { font-family: "DejaVu Sans Mono", monospace; font-size: 8pt; background: #eef2f6; padding: 0 1.5pt; }
+pre { font-family: "DejaVu Sans Mono", monospace; font-size: 7.9pt; background: #f0f4f8; padding: 4pt 7pt; margin: 3pt 0 5pt 0;
+      border-left: 3px solid #9fb3c8; line-height: 1.35; white-space: pre-wrap; }
+table { border-collapse: collapse; width: 100%; margin: 3pt 0 5pt 0; font-size: 8.4pt; }
+th { background: #d9e2ec; text-align: left; padding: 2pt 4pt; }
+td { padding: 1.8pt 4pt; border-bottom: 1px solid #d9e2ec; vertical-align: top; }
+td.n, th.n { text-align: right; white-space: nowrap; }
+.two { display: flex; gap: 12pt; }
+.two > div { flex: 1; }
+.credit { border: 1px solid #bcccdc; background: #f7f9fb; padding: 3pt 7pt; margin: 5pt 0 0 0; font-size: 8.4pt; }
+.small { font-size: 7.9pt; color: #486581; }

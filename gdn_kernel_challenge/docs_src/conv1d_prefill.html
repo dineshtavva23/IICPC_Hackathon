@@ -1,0 +1,60 @@
+<h1>conv1d_prefill</h1>
+<div class="sub">Causal depthwise convolution (width K = 4) + SiLU over a whole prompt, in one Triton kernel &middot;
+<code>my_submission/gdn_opt/conv.py</code></div>
+
+<h2>What it computes</h2>
+<p>For <code>x [B, T, C]</code> (bf16, C = 6144 = the q|k|v channels of a Gated DeltaNet layer) and
+<code>weight [C, K]</code>:</p>
+<pre>y[b, t, c]  = silu( sum_{j=0..K-1} weight[c, j] * x[b, t-K+1+j, c] )      (x = 0 before t = 0)
+state[b, c] = x[b, T-K .. T-1, c]                                         (zero-padded when T &lt; K)</pre>
+<p>It returns <code>y</code> (bf16) and the decode cache <code>conv_state [B, C, K]</code>. It works for any B, T and C;
+K is a compile-time constant.</p>
+
+<h2>How the work is divided</h2>
+<ul>
+<li><b>Grid</b> <code>(C/128, T/32, B)</code>: one program per tile of <b>32 time steps &times; 128 channels</b> of one
+sequence, 4 warps. At 1&times;4096 that is 48 &times; 128 = 6144 programs, so every SM gets many tiles and the
+memory system stays busy.</li>
+<li><b>Fused:</b> the convolution, the SiLU and the cache write are a single launch. The program that owns the
+<i>last</i> time block of each channel block also copies the last K input rows into <code>conv_state</code>, so there
+is no separate state kernel and no second pass over <code>x</code>.</li>
+<li>No padding copy: out-of-range taps (t &lt; 0 or t &ge; T) are masked loads that return 0.</li>
+</ul>
+
+<h2>Data movement and precision</h2>
+<ul>
+<li><b>Layout:</b> channels are the contiguous dimension, so each of the K = 4 shifted loads is a
+<code>[32, 128]</code> tile of whole 256-byte row segments: fully coalesced. The four shifted tiles overlap in 29 of
+their 32 rows and neighbouring time blocks share 3 halo rows, so these extra reads hit L1/L2. DRAM traffic is about
+one read of <code>x</code> plus one write of <code>y</code>.</li>
+<li><b>Registers only:</b> the 4 weights per channel are loaded once per tap as a 128-vector. The accumulator is a
+fp32 <code>[32, 128]</code> register tile. No shared memory is needed.</li>
+<li><b>Precision:</b> the bf16 inputs are converted to fp32. The products, the sum and the SiLU
+(<code>acc / (1 + exp(-acc))</code>) are fp32. The result is rounded to bf16 once, at the store. The state is copied
+bit-exactly.</li>
+<li><b>Strided input:</b> the kernel takes the batch and token strides of <code>x</code>, so the backbone passes a
+view of its fused projection output directly, without a <code>.contiguous()</code> copy.</li>
+</ul>
+
+<h2>Measured speedups</h2>
+<table>
+<tr><th>B &times; T</th><th class="n">baseline</th><th class="n">ours</th><th class="n">speedup</th>
+<th class="n">effective bandwidth</th></tr>
+<tr><td>1 &times; 4096</td><td class="n">11.85 ms</td><td class="n">0.452 ms</td><td class="n"><b>26.3x</b></td><td class="n">223 GB/s</td></tr>
+<tr><td>4 &times; 2048</td><td class="n">23.56 ms</td><td class="n">0.897 ms</td><td class="n"><b>26.3x</b></td><td class="n">224 GB/s</td></tr>
+<tr><td>1 &times; 16384</td><td class="n">47.03 ms</td><td class="n">1.798 ms</td><td class="n"><b>26.2x</b></td><td class="n">224 GB/s</td></tr>
+</table>
+<p class="small">Handout <code>evaluate.py</code> (development timing), Tesla T4 (sm_75, 320 GB/s peak), torch 2.14.1,
+Triton 3.8.0. Bandwidth = (bytes of x read + y written) / time. Correctness: 10/10 cases pass.</p>
+
+<h2>Why it is fast, and what limits it now</h2>
+<p>The baseline runs several PyTorch ops (pad, conv1d, SiLU, state slicing), each one a full pass over memory with
+intermediates in between. Ours touches each input and output byte once. The tile shape gives every warp long
+contiguous accesses and enough independent loads in flight to hide DRAM latency. At about 224 GB/s, roughly 70% of
+the T4's peak, the kernel is <b>memory-bandwidth bound</b>: the remaining gap is the usual achievable-bandwidth
+ceiling for read-plus-write streams. It could only get faster by moving fewer bytes, for example by fusing the
+convolution into the kernel that consumes its output.</p>
+
+<div class="credit"><b>Own work and libraries.</b> The kernel is our own code, written in Triton (OpenAI). Its
+interface and reference semantics are the handout's. PyTorch only allocates the outputs. No code is taken from other
+projects.</div>

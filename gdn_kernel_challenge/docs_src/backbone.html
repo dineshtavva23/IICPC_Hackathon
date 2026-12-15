@@ -1,0 +1,82 @@
+<h1>backbone</h1>
+<div class="sub">Our Qwen3.5-0.8B inference pipeline (part 2): fused projections, our five kernels, fused norms, CUDA-graph
+decode, and int8 weights for single-sequence decode &middot; <code>my_submission/gdn_opt/backbone.py</code></div>
+
+<h2>What it computes</h2>
+<p>The same model as the handout's <code>gdnbench/model.py</code>, from the given weights: 24 layers (18 Gated
+DeltaNet, 6 gated full-attention, each followed by an MLP), hidden size 1024, a 248,320-token vocabulary, and tied
+input and output embeddings. <code>prefill(ids, max_len)</code> returns the next-token logits of every sequence and
+fills the caches. <code>decode(ids)</code> advances every sequence by one token. It is general for B = 1&ndash;64,
+prompts of 1&ndash;4096 tokens and up to 256 decode steps.</p>
+
+<h2>Architecture</h2>
+<ul>
+<li><b>Weights prepared once in <code>__init__</code></b> (not timed):
+  <ul>
+  <li>Each Gated DeltaNet layer's four input projections (qkv, z, b, a) are concatenated into one matrix; so are
+  attention's q, k and v, and the MLP's gate and up.</li>
+  <li>Weights are stored in fp16 on GPUs without bf16 tensor cores (compute capability &lt; 8.0, such as the T4) and
+  in bf16 otherwise. The norms' <code>1 + w</code> factors are precomputed in fp32.</li>
+  <li>For batch-1 decode, int8 copies are made (below).</li>
+  </ul></li>
+<li><b>Layer step:</b>
+  <ul>
+  <li>The residual stream <code>h</code> is kept in <b>fp32</b>. One fused Triton kernel does <i>residual add +
+  zero-centred RMSNorm</i> in place.</li>
+  <li>Gated DeltaNet layer: one projection matmul. Its output goes as <b>strided views, without copies</b>, into our
+  <code>conv1d</code>, <code>gdn_prefill</code>/<code>gdn_decode</code> and <code>gated_rmsnorm</code> kernels,
+  which take row strides. Then the output projection.</li>
+  <li>MLP: one gate|up matmul, a fused <code>silu(gate)&middot;up</code> kernel, and the down projection.</li>
+  </ul></li>
+<li><b>Prefill:</b>
+  <ul>
+  <li>Causal attention uses PyTorch SDPA.</li>
+  <li>The batch is processed in slices of at most 16,384 tokens, which bounds activation memory at
+  64 &times; 4096.</li>
+  <li>Only the last position goes through the final norm and the 248K-row output head.</li>
+  </ul></li>
+<li><b>Decode:</b>
+  <ul>
+  <li>One step is written with static shapes only: position, attention mask and cache writes all live on the GPU, and
+  the KV cache is preallocated to <code>max_len</code> and masked. After the first eager step it is captured once as a
+  <b>CUDA graph</b> and replayed, which removes the CPU launch overhead of several hundred kernels per step.</li>
+  <li>Attention folds the 4 query heads of each KV group into SDPA's query-length dimension, so the cache is never
+  copied per head.</li>
+  <li>The recurrent state is cached in fp16; the update math stays fp32.</li>
+  </ul></li>
+<li><b>Batch-1 decode in int8:</b> a single-sequence step is bound by reading all weights once. The layer matrices use
+symmetric int8 with one fp32 scale per 64 inputs per output, read by our Triton GEMV, which splits along K so narrow
+matrices still fill the GPU, with fp32 accumulation. The output head uses int8 with one scale per vocabulary row.
+This halves the bytes read per step. Prefill and batched decode stay fp16/bf16.</li>
+</ul>
+
+<h2>Measured results</h2>
+<div class="two"><div>
+<table>
+<tr><th>scenario</th><th class="n">baseline</th><th class="n">ours</th><th class="n">speedup</th></tr>
+<tr><td>prefill_b1_t4096</td><td class="n">2499 ms</td><td class="n">361.2 ms</td><td class="n"><b>6.9x</b></td></tr>
+<tr><td>prefill_b8_t512</td><td class="n">2226 ms</td><td class="n">317.1 ms</td><td class="n"><b>7.0x</b></td></tr>
+<tr><td>decode_b1_ctx512</td><td class="n">48.3 ms</td><td class="n">5.38 ms</td><td class="n"><b>9.0x</b></td></tr>
+<tr><td>decode_b32_ctx256</td><td class="n">97.6 ms</td><td class="n">13.87 ms</td><td class="n"><b>7.0x</b></td></tr>
+</table></div><div>
+<p><b>Correctness</b> (handout <code>evaluate.py</code>): tie-aware top-1 agreement <b>0.9994</b> over 1712 positions,
+mean KL <b>5.4e-4</b> (limits 0.98 and 1e-2). On our own 2560-position batch-1 stress set: 0.9957 and 6.9e-4.</p>
+<p><b>Robustness:</b> every combination at the size limits runs on the 15 GB T4 without errors, up to B = 64 with
+4096-token prompts and 256 decode steps (peak 7.6 GiB).</p>
+</div></div>
+<p class="small">Development timing of the handout's <code>evaluate.py</code> on a Tesla T4 (sm_75), torch 2.14.1, Triton 3.8.0.
+Geometric mean 7.4x.</p>
+
+<h2>What limits it now</h2>
+<p>A 1&times;4096 prefill is about 35% cuBLAS fp16 matmuls, 31% our <code>gdn_prefill</code> (18 calls) and 15% SDPA
+attention, which uses its memory-efficient kernel on sm_75 because there is no flash kernel there for head dimension
+256. The rest is small fused kernels. Batch-1 decode reads about 0.75 GB of int8 weights per step, so it is bound by
+weight bandwidth plus the latency of several hundred small kernels in the graph.</p>
+
+<div class="credit"><b>Own work and libraries.</b> Our own code: the backbone's structure (fusions, cache layout, static
+decode step, batch slicing), all Triton kernels (the five part-1 kernels, residual add + RMSNorm,
+<code>silu&middot;mul</code>, and the int8 quantization and GEMVs), and the weight preparation. From
+<b>PyTorch</b>: dense fp16/bf16 matmuls (<code>F.linear</code> &rarr; cuBLAS), attention
+(<code>scaled_dot_product_attention</code>), the embedding lookup, RoPE and the q/k norms as tensor ops, and CUDA-graph
+capture. <b>Triton</b> (OpenAI) compiles our kernels. The model definition and weights are the handout's
+(Qwen3.5-0.8B, Apache 2.0).</div>

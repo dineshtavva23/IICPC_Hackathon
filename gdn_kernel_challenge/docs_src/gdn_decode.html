@@ -1,0 +1,59 @@
+<h1>gdn_decode</h1>
+<div class="sub">One Gated DeltaNet recurrent step, fused into a single read-modify-write pass over the state, in one Triton
+kernel &middot; <code>my_submission/gdn_opt/gdn_decode.py</code></div>
+
+<h2>What it computes</h2>
+<p>Per sequence b and head h (H = 16, D = 128), from <code>qkv [B, 3HD]</code>, <code>a, b [B, H]</code> (bf16),
+<code>A_log, dt_bias [H]</code> and the fp32 state <code>S [B, H, D, D]</code>, updated in place:</p>
+<pre>q = l2norm(q) / sqrt(D),   k = l2norm(k),   g = -exp(A_log) * softplus(a + dt_bias),   beta = sigmoid(b)
+S = exp(g) * S              decay                    kv = S^T k               what the state predicts for v
+S = S + k (beta (v - kv))^T  delta-rule update       o  = S^T q               output, from the updated state</pre>
+
+<h2>How the work is divided</h2>
+<ul>
+<li><b>Grid</b> <code>(D/BV, B&middot;H)</code>: one program owns a <code>[128 keys &times; BV values]</code> column
+slice of one head's state. Value columns are independent in every line above: the reductions run over keys, which
+stay inside the program. So the slices need <b>no communication</b>, no atomics and no second pass.</li>
+<li><b>Size-dependent slicing:</b> when B&middot;H &lt; 256, BV = 16 with 4 warps, giving 8 programs per head (128 at
+B = 1) to spread a small step over the SMs. Otherwise BV = 64 with 8 warps, so fewer and larger programs issue
+longer contiguous accesses.</li>
+<li><b>Fused:</b> the norms of q and k, the gate and beta math, the decay, both state products, the update and the
+output are one launch. Each program recomputes the two 128-element norms of its head. That costs 512 bytes of extra
+reads, far cheaper than another launch or an exchange between programs.</li>
+</ul>
+
+<h2>Data movement and precision</h2>
+<ul>
+<li>The step is <b>memory bound</b>: each head's state is 64 KB of fp32 against 4 FLOPs per element. The kernel
+reads each element of S exactly once, does the whole update in registers (the slice is a <code>[128, BV]</code>
+register tile), and writes it exactly once. Rows of S are contiguous along the value dimension, so the tile loads and
+stores are coalesced.</li>
+<li><b>Precision:</b> all math is fp32, like the reference. Only <code>o</code> is rounded to bf16. The kernel reads
+and writes S in whatever dtype S is stored in: fp32 for the kernel API (part 1), and fp16 in our backbone's decode
+cache, which halves the state traffic there.</li>
+<li><b>Strided inputs:</b> <code>qkv</code>, <code>a</code> and <code>b</code> may be views with any row stride, so
+the backbone passes slices of its fused projection output without copies.</li>
+</ul>
+
+<h2>Measured speedups</h2>
+<table>
+<tr><th>B</th><th class="n">baseline</th><th class="n">ours</th><th class="n">speedup</th><th class="n">state bandwidth (read + write)</th></tr>
+<tr><td>1</td><td class="n">89.1 &micro;s</td><td class="n">14.1 &micro;s</td><td class="n"><b>6.3x</b></td><td class="n">149 GB/s</td></tr>
+<tr><td>32</td><td class="n">1490 &micro;s</td><td class="n">303 &micro;s</td><td class="n"><b>4.9x</b></td><td class="n">221 GB/s</td></tr>
+<tr><td>256</td><td class="n">11369 &micro;s</td><td class="n">2366 &micro;s</td><td class="n"><b>4.8x</b></td><td class="n">227 GB/s</td></tr>
+</table>
+<p class="small">Handout <code>evaluate.py</code> (development timing), Tesla T4 (sm_75, 320 GB/s peak), torch 2.14.1,
+Triton 3.8.0. Bandwidth = 2 &times; B &times; H &times; D&sup2; &times; 4 bytes / time. Correctness: 11/11 cases
+pass.</p>
+
+<h2>Why it is fast, and what limits it now</h2>
+<p>The baseline runs the step as a sequence of PyTorch ops, each streaming the full fp32 state, or a temporary of the
+same size, through memory: decay, the product with k, the outer-product update, and the product with q. Ours streams
+the state once in and once out, which is the minimum for an in-place fp32 update. At B &ge; 32 the kernel runs at about
+70% of the T4's peak bandwidth, which is the <b>memory-bandwidth limit</b> for this read-plus-write pattern. At
+B = 1 the state is only 2 MB, and launch latency and the short run time limit the kernel. The remaining lever is the
+state's storage precision, which the backbone already uses (fp16 state).</p>
+
+<div class="credit"><b>Own work and libraries.</b> The kernel is our own code, written in Triton (OpenAI). The
+recurrence is the Gated DeltaNet rule (Yang, Kautz &amp; Hatamizadeh, <i>Gated Delta Networks</i>, ICLR 2025), as
+implemented by the handout's reference. No code is taken from other projects.</div>

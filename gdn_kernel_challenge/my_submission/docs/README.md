@@ -11,3 +11,5 @@ Each one is a hard one page and describes only the final version:
 - data movement: layouts, shared memory, registers, and the precision of intermediate values
 - measured speedups, and what limits the design now
 - which parts come from existing libraries, and which are our own work
+
+The PDFs are built from `docs_src/*.html` with `python docs_src/build.py` (headless Chrome; checks one page each).

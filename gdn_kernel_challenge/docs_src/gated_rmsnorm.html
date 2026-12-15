@@ -1,0 +1,53 @@
+<h1>gated_rmsnorm</h1>
+<div class="sub">Gated RMSNorm on rows of 128, in one Triton kernel &middot; <code>my_submission/gdn_opt/rmsnorm.py</code></div>
+
+<h2>What it computes</h2>
+<p>For <code>x, z [N, D]</code> (bf16, D = 128: one row per token and Gated DeltaNet head), <code>weight [D]</code>
+(fp32) and <code>eps</code>:</p>
+<pre>y[r, :] = weight * x[r, :] / sqrt(mean(x[r, :]^2) + eps) * silu(z[r, :])</pre>
+<p>It works for any N. D is a compile-time constant and must be a power of two (128 in this model).</p>
+
+<h2>How the work is divided</h2>
+<ul>
+<li><b>Grid</b> <code>(N/16,)</code>: one program normalizes <b>16 rows</b> with <b>4 warps</b>, so each warp
+handles 4 rows of 128. One row is a single 256-byte segment, and the program's <code>[16, 128]</code> tiles of
+<code>x</code> and <code>z</code> are contiguous 4 KB blocks.</li>
+<li><b>Fused:</b> the square, the row mean, the reciprocal square root, the weight, the SiLU gate and the product
+are one pass. The baseline runs them as about eight separate PyTorch ops, several of which write fp32
+intermediates to memory.</li>
+</ul>
+
+<h2>Data movement and precision</h2>
+<ul>
+<li>Each element is touched exactly once: read <code>x</code> (2 B), read <code>z</code> (2 B), write <code>y</code>
+(2 B), so 6 bytes per element. The 512-byte <code>weight</code> vector is loaded once per program and stays in
+L1/L2.</li>
+<li>The row reduction (sum of x&sup2;) is a register reduction inside the tile, so no shared-memory round trip is
+needed for a whole row.</li>
+<li><b>Precision:</b> everything is computed in fp32: the sum of squares, <code>rsqrt</code>, and
+<code>silu(z) = z / (1 + exp(-z))</code>. <code>y</code> is rounded to bf16 once.</li>
+<li><b>Strided gate:</b> in the backbone, <code>z</code> is a slice of the fused projection output, with each token
+row holding its 16 heads. The kernel computes each row's address from a token stride and a head index, so the
+gate is read straight from the projection output with no copy.</li>
+</ul>
+
+<h2>Measured speedups</h2>
+<table>
+<tr><th>N (rows of 128)</th><th class="n">baseline</th><th class="n">ours</th><th class="n">speedup</th><th class="n">effective bandwidth</th></tr>
+<tr><td>16</td><td class="n">31.4 &micro;s</td><td class="n">4.8 &micro;s</td><td class="n"><b>6.5x</b></td><td class="n">(launch bound)</td></tr>
+<tr><td>4,096</td><td class="n">108.5 &micro;s</td><td class="n">16.8 &micro;s</td><td class="n"><b>6.5x</b></td><td class="n">187 GB/s</td></tr>
+<tr><td>65,536</td><td class="n">2388 &micro;s</td><td class="n">215 &micro;s</td><td class="n"><b>11.1x</b></td><td class="n">234 GB/s</td></tr>
+<tr><td>262,144</td><td class="n">9391 &micro;s</td><td class="n">838 &micro;s</td><td class="n"><b>11.2x</b></td><td class="n">240 GB/s</td></tr>
+</table>
+<p class="small">Handout <code>evaluate.py</code> (development timing), Tesla T4 (sm_75, 320 GB/s peak), torch 2.14.1,
+Triton 3.8.0. Bandwidth = 6 bytes &times; N &times; 128 / time. Correctness: 16/16 cases pass.</p>
+
+<h2>Why it is fast, and what limits it now</h2>
+<p>A normalization has almost no arithmetic per byte, so its speed is set by how many bytes it moves. Fusing
+everything into one pass moves the minimum of 6 bytes per element, where the baseline's chain of ops moves several
+times that. At large N the kernel streams at about 240 GB/s, roughly 75% of the T4's peak, and is <b>memory-bandwidth
+bound</b>. At N = 16 the work is only 12 KB, so the 4.8 &micro;s is <b>launch latency</b>. In the backbone the call
+sits inside the decode CUDA graph, which removes most of that cost.</p>
+
+<div class="credit"><b>Own work and libraries.</b> The kernel is our own code, written in Triton (OpenAI). Its
+interface and reference semantics are the handout's. No code is taken from other projects.</div>
