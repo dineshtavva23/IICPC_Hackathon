@@ -62,6 +62,10 @@ SCAN_WARPS = 8   # h kernel
 BVO = 32
 O_WARPS = 4
 O_NV = 4         # value slices per output program: qd and attn are loaded once per chunk, not once per slice
+O_IMPL = 1       # experiment: 2 = K-looped output kernel (_chunk_o2) with O2_BV-wide value slices
+O2_BV = 64
+O2_BK = 32
+O2_WARPS = 4
 
 
 @triton.jit
@@ -293,6 +297,35 @@ def _chunk_o_kernel(qd_ptr, attn_ptr, h_ptr, vn_ptr, o_ptr, T, NT,
         tl.store(ob + (t * H * D)[:, None] + dv[None, :], o.to(o_ptr.dtype.element_ty), mask=(t < T)[:, None])
 
 
+@triton.jit
+def _chunk_o2_kernel(qd_ptr, attn_ptr, h_ptr, vn_ptr, o_ptr, T, NT,
+                     H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, BK: tl.constexpr):
+    """o_i[:, slice] = sum over BK-wide key blocks of qd_i[:, kb] h_i[kb, slice], + attn_i vn_i[:, slice]: one fp32
+    accumulator tile, small operand tiles (no spills)."""
+    i = tl.program_id(0)
+    bh = tl.program_id(1)
+    pid_v = tl.program_id(2)
+    bi = bh // H
+    h = bh % H
+    r = tl.arange(0, BT)
+    kk = tl.arange(0, BK)
+    dv = pid_v * BV + tl.arange(0, BV)
+    cbi = bh.to(tl.int64) * NT + i
+    qp = qd_ptr + cbi * BT * D
+    hp = h_ptr + cbi * D * D
+    acc = tl.zeros([BT, BV], dtype=tl.float32)
+    for k0 in range(0, D, BK):
+        qd = tl.load(qp + r[:, None] * D + (k0 + kk)[None, :])
+        hh = tl.load(hp + (k0 + kk)[:, None] * D + dv[None, :])
+        acc = tl.dot(qd, hh, acc=acc)
+    at = tl.load(attn_ptr + cbi * BT * BT + r[:, None] * BT + r[None, :])
+    vn = tl.load(vn_ptr + cbi * BT * D + r[:, None] * D + dv[None, :])
+    acc = tl.dot(at, vn, acc=acc)
+    t = i * BT + r
+    ob = o_ptr + (bi.to(tl.int64) * T * H + h) * D
+    tl.store(ob + (t * H * D)[:, None] + dv[None, :], acc.to(o_ptr.dtype.element_ty), mask=(t < T)[:, None])
+
+
 def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=None):
     B, T, C = qkv.shape
     H = A_log.numel()
@@ -332,8 +365,12 @@ def _scan(qkv, H, parts, lowp=LOWP, bv=BV, sw=SCAN_WARPS, info=None, bvo=BVO, ow
     k1 = _chunk_h_kernel[(D // bv, B * H)](u, w, kd, cd, hst, vn, state, NT,
                                            H=H, D=D, BT=BT, BV=bv, num_warps=sw, num_stages=1)
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
-    k2 = _chunk_o_kernel[(NT, B * H, D // (bvo * O_NV))](qd, attn, hst, vn, o, T, NT, H=H, D=D, BT=BT, BV=bvo,
-                                                         LOWP=lowp, NV=O_NV, num_warps=ow, num_stages=1)
+    if O_IMPL == 2:
+        k2 = _chunk_o2_kernel[(NT, B * H, D // O2_BV)](qd, attn, hst, vn, o, T, NT, H=H, D=D, BT=BT, BV=O2_BV,
+                                                       BK=O2_BK, num_warps=O2_WARPS, num_stages=1)
+    else:
+        k2 = _chunk_o_kernel[(NT, B * H, D // (bvo * O_NV))](qd, attn, hst, vn, o, T, NT, H=H, D=D, BT=BT, BV=bvo,
+                                                             LOWP=lowp, NV=O_NV, num_warps=ow, num_stages=1)
     if info is not None:
         info["h"] = (k1.n_regs, k1.n_spills)
         info["o"] = (k2.n_regs, k2.n_spills)
