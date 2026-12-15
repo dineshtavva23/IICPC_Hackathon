@@ -57,6 +57,9 @@ LOWP = True     # fp16-input / fp32-accumulate matmuls outside the inverse
 BK = 32         # column slice width for the Gram matrices in kernel 1
 BV = 32         # value-dimension slice per state-pass program
 A_WARPS = 4
+INV_UNROLL = 0   # experiment flags (0/1), see the kernels
+INV_ROWREG = 0
+H_ACC = 0
 UW_WARPS = 4
 SCAN_WARPS = 8   # h kernel
 BVO = 32
@@ -74,7 +77,8 @@ def _mm(a, b, LOWP: tl.constexpr):
 
 @triton.jit
 def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn_ptr, vec_ptr,
-                    T, NT, scale, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
+                    T, NT, scale, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
+                    INV_UNROLL: tl.constexpr, INV_ROWREG: tl.constexpr):
     i = tl.program_id(0)
     bh = tl.program_id(1)
     bi = bh // H
@@ -143,13 +147,32 @@ def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn
     # X[i] = -A[i] - sum_j A[i, j] X[j]; rows 0 and 1 are already -A. The two 16x16 chains are interleaved.
     X00 = -A00
     X11 = -A11
-    for row in range(2, 16):
-        a0 = -tl.load(ib + row * BT + s16)
-        a1 = -tl.load(ib + (16 + row) * BT + 16 + s16)
-        a0 = a0 + tl.sum(a0[:, None] * X00, 0)
-        a1 = a1 + tl.sum(a1[:, None] * X11, 0)
-        X00 = tl.where(s16[:, None] == row, a0[None, :], X00)
-        X11 = tl.where(s16[:, None] == row, a1[None, :], X11)
+    if INV_UNROLL:
+        for row in tl.static_range(2, 16):
+            sel = s16[:, None] == row
+            if INV_ROWREG:
+                a0 = -tl.sum(tl.where(sel, A00, 0.0), 0)
+                a1 = -tl.sum(tl.where(sel, A11, 0.0), 0)
+            else:
+                a0 = -tl.load(ib + row * BT + s16)
+                a1 = -tl.load(ib + (16 + row) * BT + 16 + s16)
+            a0 = a0 + tl.sum(a0[:, None] * X00, 0)
+            a1 = a1 + tl.sum(a1[:, None] * X11, 0)
+            X00 = tl.where(sel, a0[None, :], X00)
+            X11 = tl.where(sel, a1[None, :], X11)
+    else:
+        for row in range(2, 16):
+            sel = s16[:, None] == row
+            if INV_ROWREG:
+                a0 = -tl.sum(tl.where(sel, A00, 0.0), 0)
+                a1 = -tl.sum(tl.where(sel, A11, 0.0), 0)
+            else:
+                a0 = -tl.load(ib + row * BT + s16)
+                a1 = -tl.load(ib + (16 + row) * BT + 16 + s16)
+            a0 = a0 + tl.sum(a0[:, None] * X00, 0)
+            a1 = a1 + tl.sum(a1[:, None] * X11, 0)
+            X00 = tl.where(sel, a0[None, :], X00)
+            X11 = tl.where(sel, a1[None, :], X11)
     inv00 = X00 + eye
     inv11 = X11 + eye
     inv10 = -tl.dot(inv11, tl.dot(A10, inv00, input_precision="ieee"), input_precision="ieee")
@@ -162,7 +185,8 @@ def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn
 
 @triton.jit
 def _chunk_uw_kernel(qkv_ptr, inv_ptr, vec_ptr, u_ptr, w_ptr, qd_ptr, kd_ptr, cd_ptr, T, NT,
-                     H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr, LOWP: tl.constexpr):
+                     H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr, LOWP: tl.constexpr,
+                     NEG_W: tl.constexpr):
     i = tl.program_id(0)
     bh = tl.program_id(1)
     pd = tl.program_id(2)
@@ -192,7 +216,8 @@ def _chunk_uw_kernel(qkv_ptr, inv_ptr, vec_ptr, u_ptr, w_ptr, qd_ptr, kd_ptr, cd
     ob = cb * BT * D
     otile = r[:, None] * D + d[None, :]
     tl.store(u_ptr + ob + otile, _mm(inv, v * beta[:, None], LOWP).to(ST))
-    tl.store(w_ptr + ob + otile, _mm(inv, k * (beta * eg)[:, None], LOWP).to(ST))
+    wv = _mm(inv, k * (beta * eg)[:, None], LOWP)
+    tl.store(w_ptr + ob + otile, (-wv if NEG_W else wv).to(ST))
     tl.store(kd_ptr + ob + otile, (k * tl.exp(gc_last - gc)[:, None]).to(ST))
     q = tl.load(base + tile, mask=m2, other=0.0).to(tl.float32) * (rq * eg)[:, None]
     tl.store(qd_ptr + ob + otile, q.to(ST))
@@ -202,7 +227,8 @@ def _chunk_uw_kernel(qkv_ptr, inv_ptr, vec_ptr, u_ptr, w_ptr, qd_ptr, kd_ptr, cd
 
 @triton.jit
 def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, NT,
-                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, LOWP: tl.constexpr):
+                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, LOWP: tl.constexpr,
+                    HACC: tl.constexpr):
     """Sequential over chunks: stores each chunk's starting state h_i and vn_i = u_i - w_i h_i, then advances
     S = e^(gc_last) S + kd^T vn. Only what the recurrence needs is inside the loop; o is computed afterwards.
     The next chunk's w, kd, u and decay are loaded at the top of each step, so their memory latency overlaps this
@@ -242,10 +268,17 @@ def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, NT,
         cdn = tl.load(cd_ptr + nx)
         tl.store(h_ptr + hc + th, S0.to(HT))
         tl.store(h_ptr + hc + DH * D + th, S1.to(HT))
-        vn = u.to(tl.float32) - _mm(w0, S0, LOWP) - _mm(w1, S1, LOWP)
-        tl.store(vn_ptr + cb + tv, vn.to(HT))
-        S0 = S0 * cd + _mm(tl.trans(kd0), vn, LOWP)
-        S1 = S1 * cd + _mm(tl.trans(kd1), vn, LOWP)
+        if HACC:                                       # w holds -w: vn = u + (-w) S as accumulating matmuls
+            vn = tl.dot(w1, S1.to(HT), acc=tl.dot(w0, S0.to(HT), acc=u.to(tl.float32)))
+            vh = vn.to(HT)
+            tl.store(vn_ptr + cb + tv, vh)
+            S0 = tl.dot(tl.trans(kd0), vh, acc=S0 * cd)
+            S1 = tl.dot(tl.trans(kd1), vh, acc=S1 * cd)
+        else:
+            vn = u.to(tl.float32) - _mm(w0, S0, LOWP) - _mm(w1, S1, LOWP)
+            tl.store(vn_ptr + cb + tv, vn.to(HT))
+            S0 = S0 * cd + _mm(tl.trans(kd0), vn, LOWP)
+            S1 = S1 * cd + _mm(tl.trans(kd1), vn, LOWP)
         w0 = w0n
         w1 = w1n
         kd0 = kd0n
@@ -299,7 +332,8 @@ def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=No
     attn = torch.empty(B * H, NT, BT, BT, dtype=sd, device=dev)
     vec = torch.empty(B * H, NT, 4, BT, dtype=torch.float32, device=dev)
     k1 = _chunk_a_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, inv, attn, vec, T, NT, D ** -0.5,
-                                      H=H, D=D, BT=BT, BK=BK, num_warps=aw, num_stages=1)
+                                      H=H, D=D, BT=BT, BK=BK, INV_UNROLL=INV_UNROLL, INV_ROWREG=INV_ROWREG,
+                                      num_warps=aw, num_stages=1)
     u = torch.empty(B * H, NT * BT, D, dtype=sd, device=dev)
     w = torch.empty_like(u)
     qd = torch.empty_like(u)
@@ -307,7 +341,8 @@ def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=No
     cd = torch.empty(B * H, NT, dtype=torch.float32, device=dev)
     BD = D // 2
     k2 = _chunk_uw_kernel[(NT, B * H, D // BD)](qkv, inv, vec, u, w, qd, kd, cd, T, NT,
-                                                H=H, D=D, BT=BT, BD=BD, LOWP=lowp, num_warps=uw, num_stages=1)
+                                                H=H, D=D, BT=BT, BD=BD, LOWP=lowp, NEG_W=H_ACC, num_warps=uw,
+                                                num_stages=1)
     if info is not None:
         info["a"] = (k1.n_regs, k1.n_spills)
         info["uw"] = (k2.n_regs, k2.n_spills)
@@ -323,7 +358,8 @@ def _scan(qkv, H, parts, lowp=LOWP, bv=BV, sw=SCAN_WARPS, info=None, bvo=BVO, ow
     vn = torch.empty_like(u)
     state = torch.empty(B, H, D, D, dtype=torch.float32, device=qkv.device)
     k1 = _chunk_h_kernel[(D // bv, B * H)](u, w, kd, cd, hst, vn, state, NT,
-                                           H=H, D=D, BT=BT, BV=bv, LOWP=lowp, num_warps=sw, num_stages=1)
+                                           H=H, D=D, BT=BT, BV=bv, LOWP=lowp, HACC=H_ACC and lowp, num_warps=sw,
+                                           num_stages=1)
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
     k2 = _chunk_o_kernel[(NT, B * H, D // (bvo * O_NV))](qd, attn, hst, vn, o, T, NT, H=H, D=D, BT=BT, BV=bvo,
                                                          LOWP=lowp, NV=O_NV, num_warps=ow, num_stages=1)
