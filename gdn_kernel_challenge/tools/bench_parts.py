@@ -39,7 +39,7 @@ for B, T in [(1, 4096), (8, 512)]:
     print(f"B={B} T={T}")
     t_a = ms(lambda: gp._chunk_a_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, inv, attn, vec, T, NT,
                                                      D ** -0.5, a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                                                     H=H, D=D, BT=gp.BT, BK=gp.BK,
+                                                     H=H, D=D, BT=gp.BT, BK=gp.BK, GRAM=gp.GRAM,
                                                      num_warps=gp.A_WARPS, num_stages=1))
     parts = gp._prep(qkv, a, b, A_log, dt_bias)
     t_prep = ms(lambda: gp._prep(qkv, a, b, A_log, dt_bias))

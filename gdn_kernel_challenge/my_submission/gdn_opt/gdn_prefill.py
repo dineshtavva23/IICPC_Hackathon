@@ -64,6 +64,8 @@ O_WARPS = 4
 O_NV = 4         # value slices per output program: qd and attn are loaded once per chunk, not once per slice
 O_IMPL = 1       # experiment: 2 = K-looped output kernel (_chunk_o2) with O2_BV-wide value slices
 O2_BV = 64
+GRAM = 0         # experiment: Gram matrices in kernel 1: 0 = fp32 IEEE (CUDA cores), 3 = three fp16 tensor-core
+                 # products of a hi/lo split (~fp32 accuracy), 1 = one fp16 product
 O2_BK = 32
 O2_WARPS = 4
 
@@ -77,8 +79,32 @@ def _mm(a, b, LOWP: tl.constexpr):
 
 
 @triton.jit
+def _gram(a, b, GRAM: tl.constexpr):
+    """a @ b^T for fp32 tiles. GRAM 0: IEEE fp32. GRAM 3: split x = hi + lo with hi = fp16(x), lo = fp16(x - hi) and
+    sum hi hi + hi lo + lo hi on the fp16 tensor cores (the lo lo term is below fp32 rounding). Inputs are scaled by
+    2^6 first (exact) so lo stays in fp16's normal range for unit-norm rows. GRAM 1: a single fp16 product."""
+    if GRAM == 0:
+        return tl.dot(a, tl.trans(b), input_precision="ieee")
+    elif GRAM == 1:
+        return tl.dot(a.to(tl.float16), tl.trans(b.to(tl.float16)), out_dtype=tl.float32)
+    else:
+        a = a * 64.0
+        b = b * 64.0
+        ah = a.to(tl.float16)
+        bh = b.to(tl.float16)
+        al = (a - ah.to(tl.float32)).to(tl.float16)
+        bl = (b - bh.to(tl.float32)).to(tl.float16)
+        bht = tl.trans(bh)
+        acc = tl.dot(al, bht, out_dtype=tl.float32)
+        acc = tl.dot(ah, tl.trans(bl), acc=acc, out_dtype=tl.float32)
+        acc = tl.dot(ah, bht, acc=acc, out_dtype=tl.float32)
+        return acc * (1.0 / 4096.0)
+
+
+@triton.jit
 def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn_ptr, vec_ptr,
-                    T, NT, scale, sab, sat, sbb, sbt, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
+                    T, NT, scale, sab, sat, sbb, sbt, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
+                    GRAM: tl.constexpr):
     i = tl.program_id(0)
     bh = tl.program_id(1)
     bi = bh // H
@@ -107,8 +133,8 @@ def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn
     for c in range(0, D, BK):                          # pass 2: Gram matrices of the normalized q, k
         ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32) * rk[:, None]
         qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32) * rq[:, None]
-        kk += tl.dot(ks, tl.trans(ks), input_precision="ieee")
-        qk += tl.dot(qs, tl.trans(ks), input_precision="ieee")
+        kk += _gram(ks, ks, GRAM)
+        qk += _gram(qs, ks, GRAM)
 
     ia = bi.to(tl.int64) * sab + t * sat + h          # a and b may be strided views: (batch, token) strides
     ib_ = bi.to(tl.int64) * sbb + t * sbt + h
@@ -339,7 +365,7 @@ def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=No
     vec = torch.empty(B * H, NT, 4, BT, dtype=torch.float32, device=dev)
     k1 = _chunk_a_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, inv, attn, vec, T, NT, D ** -0.5,
                                       a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                                      H=H, D=D, BT=BT, BK=BK, num_warps=aw, num_stages=1)
+                                      H=H, D=D, BT=BT, BK=BK, GRAM=GRAM, num_warps=aw, num_stages=1)
     u = torch.empty(B * H, NT * BT, D, dtype=sd, device=dev)
     w = torch.empty_like(u)
     qd = torch.empty_like(u)
