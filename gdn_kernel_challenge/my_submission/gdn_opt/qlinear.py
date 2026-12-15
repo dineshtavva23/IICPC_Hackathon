@@ -52,6 +52,69 @@ def _w8_mm_kernel(x_ptr, w_ptr, s_ptr, y_ptr, M, N, K: tl.constexpr, BM: tl.cons
     tl.store(y_ptr + m[:, None] * N + n[None, :], (acc * s[None, :]).to(y_ptr.dtype.element_ty), mask=mm & nm)
 
 
+@triton.jit
+def _w8g_gemv_kernel(x_ptr, w_ptr, s_ptr, y_ptr, N, NG, GPS, G: tl.constexpr, BN: tl.constexpr,
+                     ATOMIC: tl.constexpr):
+    """y[n] (+)= sum over this program's K groups of (sum_k x[k] q[k, n]) * s[group, n]. Grid (N blocks, K splits):
+    program (pn, pk) covers groups pk*GPS .. pk*GPS + GPS - 1 (of NG); with ATOMIC the partial sums are added to a
+    zeroed fp32 y."""
+    pn = tl.program_id(0)
+    pk = tl.program_id(1)
+    n = pn * BN + tl.arange(0, BN)
+    k = tl.arange(0, G)
+    nm = n < N
+    acc = tl.zeros([BN], dtype=tl.float32)
+    g0 = pk * GPS
+    for gi in range(0, GPS):
+        g = g0 + gi
+        ok = g < NG
+        x = tl.load(x_ptr + g * G + k, mask=(k < G) & ok, other=0.0).to(tl.float32)
+        w = tl.load(w_ptr + (g * G + k)[:, None].to(tl.int64) * N + n[None, :], mask=nm[None, :] & ok,
+                    other=0).to(tl.float32)
+        sc = tl.load(s_ptr + g.to(tl.int64) * N + n, mask=nm & ok, other=0.0)
+        acc += tl.sum(w * x[:, None], axis=0) * sc
+    if ATOMIC:
+        tl.atomic_add(y_ptr + n, acc, mask=nm)
+    else:
+        tl.store(y_ptr + n, acc.to(y_ptr.dtype.element_ty), mask=nm)
+
+
+G8 = 64            # weights per scale (along K) for the grouped layout
+TARGET_PROGRAMS = 160
+BN8 = 128
+
+
+def quantize_g(w, G=None):
+    """[N, K] float weight -> (int8 [K, N] transposed, fp32 scales [K / G, N]): one scale per G inputs per output."""
+    G = G or G8
+    N, K = w.shape
+    assert K % G == 0
+    wf = w.float().view(N, K // G, G)
+    s = wf.abs().amax(-1).clamp_min(1e-8) / 127.0                              # [N, K/G]
+    q = torch.round(wf / s[..., None]).clamp_(-127, 127).to(torch.int8).view(N, K)
+    return q.t().contiguous(), s.t().contiguous()
+
+
+def linear_w8g(x, q, s):
+    """One row x [1, K] (any float dtype) @ grouped int8 weight -> [1, N]. Narrow outputs are split along K so the
+    GPU has enough programs; those return fp32 (partial sums are added atomically), the others x's dtype."""
+    K, N = q.shape
+    NG = s.shape[0]
+    G = K // NG
+    x2 = x.reshape(-1, K).contiguous()
+    assert x2.shape[0] == 1
+    nb = triton.cdiv(N, BN8)
+    split = max(1, min(NG, triton.cdiv(TARGET_PROGRAMS, nb)))
+    gps = triton.cdiv(NG, split)
+    split = triton.cdiv(NG, gps)
+    if split > 1:
+        y = torch.zeros(1, N, device=x.device, dtype=torch.float32)
+    else:
+        y = torch.empty(1, N, device=x.device, dtype=x.dtype)
+    _w8g_gemv_kernel[(nb, split)](x2, q, s, y, N, NG, gps, G=G, BN=BN8, ATOMIC=split > 1, num_warps=4)
+    return y.reshape(*x.shape[:-1], N)
+
+
 def quantize(w):
     """[N, K] float weight -> (int8 [K, N] transposed, fp32 scale [N])."""
     wf = w.float()

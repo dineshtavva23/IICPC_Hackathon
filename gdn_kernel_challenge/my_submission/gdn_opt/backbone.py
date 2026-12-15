@@ -24,12 +24,12 @@ from .conv import conv1d_decode, conv1d_prefill
 from .fused import add_rmsnorm, silu_mul
 from .gdn_decode import gdn_decode
 from .gdn_prefill import gdn_prefill
-from .qlinear import linear_w8, quantize
+from .qlinear import linear_w8, linear_w8g, quantize, quantize_g
 from .rmsnorm import gated_rmsnorm
 
 PREFILL_TOKENS = 16384
 STATE_DTYPE = torch.float16   # GDN recurrent state in the decode cache (math stays fp32; halves state traffic)
-W8_DECODE = False            # decode step: int8 weight-only projections and MLPs
+W8_DECODE = True             # batch-1 decode step: grouped int8 weight-only projections and MLPs (qlinear.py)
 HEAD_GEMV = "int8"           # batch-1 decode output head through our GEMV: "int8" (per-row scales), "fp16" (transposed copy) or None
 
 
@@ -80,12 +80,12 @@ class Backbone:
             self.layers.append(L)
         self.inv_freq = 1.0 / (d.rope_theta ** (torch.arange(0, d.rotary_dim, 2, dtype=torch.float, device=dev)
                                                 / d.rotary_dim))
-        self.w8 = {}                # id(fp16 weight) -> (int8 weight, row scales), used by the decode step
+        self.w8 = {}                # id(fp16 weight) -> (int8 weight, group scales), used by the batch-1 decode step
         if W8_DECODE:
             for L in self.layers:
                 for k in ("w_in", "out", "gate_up", "down", "w_qkv", "o"):
                     if k in L:
-                        self.w8[id(L[k])] = quantize(L[k])
+                        self.w8[id(L[k])] = quantize_g(L[k])
         self.head_t = None          # transposed output head for the batch-1 GEMV
         if HEAD_GEMV == "int8":
             self.head_t = quantize(self.embed)
@@ -118,15 +118,15 @@ class Backbone:
         xr = x[..., :rd]
         return torch.cat((xr * cos + _rotate_half(xr) * sin, x[..., rd:]), dim=-1)
 
-    def _lin(self, x, w, dec):
-        """x @ w^T; in the decode step with the int8 copy of w if there is one."""
-        q = self.w8.get(id(w)) if dec else None
-        return F.linear(x, w) if q is None else linear_w8(x, *q)
+    def _lin(self, x, w, w8):
+        """x @ w^T; with w8 (batch-1 decode) through the grouped int8 copy of w if there is one."""
+        q = self.w8.get(id(w)) if w8 else None
+        return F.linear(x, w) if q is None else linear_w8g(x, *q)
 
-    def _mlp(self, L, h, x, dec=False):
+    def _mlp(self, L, h, x, w8=False):
         """h += x; returns the MLP output for the new h (to be added by the next add_rmsnorm)."""
         y = add_rmsnorm(h, x, L["post_norm"], self.d.eps, self.dt)
-        return self._lin(silu_mul(self._lin(y, L["gate_up"], dec)), L["down"], dec)
+        return self._lin(silu_mul(self._lin(y, L["gate_up"], w8)), L["down"], w8)
 
     def _split_gdn(self, p):
         """Views (no copies) of the fused projection output: our kernels take the row stride."""
@@ -139,15 +139,15 @@ class Backbone:
         return gated_rmsnorm(o.reshape(-1, d.lin_dv), z, L["norm_w"], d.eps, z_heads=d.lin_heads,
                              z_stride=z.stride(-2))
 
-    def _attn_proj(self, L, x, shape, dec=False):
+    def _attn_proj(self, L, x, shape, w8=False):
         d = self.d
         nq, nk = d.n_heads * 2 * d.head_dim, d.n_kv_heads * d.head_dim
-        p = self._lin(x, L["w_qkv"], dec)
+        p = self._lin(x, L["w_qkv"], w8)
         qg = p[..., :nq].reshape(*shape, d.n_heads, 2 * d.head_dim)
         q, gate = qg[..., :d.head_dim], qg[..., d.head_dim:].reshape(*shape, -1)
         q = _rms_zc(q, L["q_norm"], d.eps, self.dt)
         k = _rms_zc(p[..., nq:nq + nk].reshape(*shape, d.n_kv_heads, d.head_dim), L["k_norm"], d.eps, self.dt)
-        v = p[..., nq + nk:].reshape(*shape, d.n_kv_heads, d.head_dim)
+        v = p[..., nq + nk:].reshape(*shape, d.n_kv_heads, d.head_dim).to(self.dt)   # p may be fp32 (int8 path)
         return q, k, v, gate
 
     # ------------------------------------------------------------------ prefill
@@ -207,17 +207,18 @@ class Backbone:
         self.mask.index_fill_(0, pos, True)
         h = F.embedding(self.ids, self.embed).float()                            # [B, hidden] fp32
         rep = d.n_heads // d.n_kv_heads
+        w8 = B == 1
         x = None
         for i, L in enumerate(self.layers):
             x = add_rmsnorm(h, x, L["in_norm"], d.eps, dt)
             if L["type"] == "linear_attention":
-                qkv, z, b, a = self._split_gdn(self._lin(x, L["w_in"], True))
+                qkv, z, b, a = self._split_gdn(self._lin(x, L["w_in"], w8))
                 qkv = conv1d_decode(qkv, self.conv[i], L["conv_w"])
                 o = gdn_decode(qkv, a, b, L["A_log"], L["dt_bias"], self.ssm[i])
                 y = self._gnorm(o, z, L)
-                x = self._lin(y.reshape(B, -1), L["out"], True)
+                x = self._lin(y.reshape(B, -1), L["out"], w8)
             else:
-                q, k, v, gate = self._attn_proj(L, x, (B,), True)
+                q, k, v, gate = self._attn_proj(L, x, (B,), w8)
                 q = self._apply_rope(q[:, :, None], cos, sin)                    # [B, nH, 1, hd]
                 k = self._apply_rope(k[:, :, None], cos, sin)
                 self.kc[i].index_copy_(2, pos, k)
@@ -227,8 +228,8 @@ class Backbone:
                 o = F.scaled_dot_product_attention(q.reshape(B, d.n_kv_heads, rep, d.head_dim), self.kc[i],
                                                    self.vc[i], attn_mask=self.mask[None, None, None],
                                                    scale=d.head_dim ** -0.5)
-                x = self._lin(o.reshape(B, -1) * torch.sigmoid(gate), L["o"], True)
-            x = self._mlp(L, h, x, True)
+                x = self._lin(o.reshape(B, -1) * torch.sigmoid(gate).to(dt), L["o"], w8)
+            x = self._mlp(L, h, x, w8)
         self.pos.add_(1)
         y = add_rmsnorm(h, x, self.final_norm, d.eps, dt)
         return linear_w8(y, *self.head_t) if (self.head_t is not None and B == 1) else F.linear(y, self.embed)
