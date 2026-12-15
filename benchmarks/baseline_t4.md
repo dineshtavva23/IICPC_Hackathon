@@ -281,3 +281,28 @@ fill the GPU (atomic fp32 partial sums). Used only when B == 1 (decode); prefill
 - End to end, inside the decode CUDA graph: decode_b1_ctx512 7.02 -> 5.38 ms (6.16x -> 9.00x). Other scenarios unchanged.
 - Accuracy: default set top-1 0.9994 (1 mismatch), KL 5.37e-4; batch-1 stress set top-1 0.9957, KL 6.92e-4
   (fp16 path: 0.9992). Limits 0.98 and 1e-2.
+
+## gdn_prefill: output kernel and kernel 1 (2026-12-15)
+
+Per-kernel probe (tools/scale_prefill.py, time-based warm-up, B x 4096): every kernel's time doubles with B, so all
+four are throughput-bound even at B = 1. Registers/spills at the start: A 168/0, uw 219/0, state 246/0, o 255/36.
+The state pass fits one 8-warp program per SM (246 regs x 256 threads), so B = 1's 64 programs run in two waves.
+
+ab_prefill new/old at 1x4096 / 4x2048 / 8x512 / 1x16384:
+
+| change | new/old | |
+|---|---|---|
+| output kernel: one fp32 [32 x 64] accumulator, 32-wide key steps (190 regs, 0 spills; bit-identical o) | 0.930-0.945 | kept |
+| ... with 8 warps / 32-wide value slices / 64-wide key steps | 0.99-1.01 | dropped |
+| old output kernel with 2 or 1 value slices per program (more spills) | 1.05 / 2.65 | dropped |
+| kernel 1 reads q, k once (raw Gram matrices scaled by rk_i rk_j afterwards) | 0.979-0.983 | kept |
+| kernel 1 Gram matrices on fp16 tensor cores: hi/lo split (3 products) / single product | 3.3 / 1.2 | dropped (1-warp layout conversions) |
+| kernel 1 with 2 warps; BK = 16 or 64 | 1.03-1.09; ~1.0 | dropped |
+| state pass without prefetch (236 regs) | 1.00 | dropped |
+| state pass capped at 128 registers (2 programs per SM) | 2.0-2.7 (124-136 spills) | dropped |
+| uw kernel with 32-wide slices | 1.02-1.06 | dropped |
+
+Quick evaluation at 0d839d1: all kernels correct; gdn_prefill 4.83x (was 4.59x); e2e top-1 0.9994, KL 5.36e-4,
+geomean 7.27x on a run where the baseline itself was ~7% slower than in earlier runs.
+gdn_decode / conv1d_decode tile sweep (tools/bench_decode.py): current settings remain the fastest at B = 32 and 256
+(225-228 GB/s); B = 1 is launch bound.
