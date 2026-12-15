@@ -38,8 +38,7 @@ for B, T in [(1, 4096), (8, 512)]:
     vec = torch.empty(B * H, NT, 4, gp.BT, device="cuda")
     print(f"B={B} T={T}")
     t_a = ms(lambda: gp._chunk_a_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, inv, attn, vec, T, NT,
-                                                     D ** -0.5, H=H, D=D, BT=gp.BT, BK=gp.BK, INV_UNROLL=gp.INV_UNROLL,
-                                                     INV_ROWREG=gp.INV_ROWREG,
+                                                     D ** -0.5, H=H, D=D, BT=gp.BT, BK=gp.BK,,
                                                      num_warps=gp.A_WARPS, num_stages=1))
     parts = gp._prep(qkv, a, b, A_log, dt_bias)
     t_prep = ms(lambda: gp._prep(qkv, a, b, A_log, dt_bias))
@@ -50,15 +49,15 @@ for B, T in [(1, 4096), (8, 512)]:
     st = torch.empty(B, H, D, D, device="cuda")
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device="cuda")
     t_h = ms(lambda: gp._chunk_h_kernel[(D // gp.BV, B * H)](u, w, kd, cd, hst, vn, st, NT, H=H, D=D, BT=gp.BT,
-                                                               BV=gp.BV, LOWP=gp.LOWP, HACC=gp.H_ACC, num_warps=gp.SCAN_WARPS,
+                                                               BV=gp.BV, FULLK=gp.H_FULLK, num_warps=gp.SCAN_WARPS,
                                                                num_stages=1))
     t_o = ms(lambda: gp._chunk_o_kernel[(NT, B * H, D // gp.BVO)](qd, at, hst, vn, o, T, NT, H=H, D=D, BT=gp.BT,
-                                                                    BV=gp.BVO, LOWP=gp.LOWP, NV=1, num_warps=gp.O_WARPS,
+                                                                    BV=gp.BVO, LOWP=gp.LOWP, NV=1, FULLK=gp.O_FULLK, num_warps=gp.O_WARPS,
                                                                     num_stages=1))
     for st_ in (1, 2):
         try:
             t2 = ms(lambda: gp._chunk_h_kernel[(D // gp.BV, B * H)](u, w, kd, cd, hst, vn, st, NT, H=H, D=D,
-                                                                      BT=gp.BT, BV=gp.BV, LOWP=gp.LOWP, HACC=gp.H_ACC,
+                                                                      BT=gp.BT, BV=gp.BV, FULLK=gp.H_FULLK,
                                                                       num_warps=gp.SCAN_WARPS, num_stages=st_))
             print(f"  h with num_stages={st_}: {t2:6.3f} ms")
         except Exception as ex:  # noqa: BLE001

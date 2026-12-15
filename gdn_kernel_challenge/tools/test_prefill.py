@@ -41,7 +41,7 @@ def torch_intermediates(qkv, a, b, A_log, dt_bias):
     A = ((k * beta[..., None]) @ k.transpose(-1, -2) * decay).tril(-1)
     inv = torch.linalg.inv(torch.eye(BT, dtype=A.dtype) + A)
     u = inv @ (v * beta[..., None])
-    w = inv @ (k * (beta * gc.exp())[..., None])
+    w = -(inv @ (k * (beta * gc.exp())[..., None]))          # gdn_prefill stores w negated
     qd = q * gc.exp()[..., None]
     kd = k * (gc[..., -1:] - gc).exp()[..., None]
     attn = (q @ k.transpose(-1, -2)) * decay
