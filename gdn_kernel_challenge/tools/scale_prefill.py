@@ -3,6 +3,7 @@ a fixed length. Time that stays flat while B doubles means the kernel is latency
 means it is throughput bound. Run from gdn_kernel_challenge/:
     python tools/scale_prefill.py [NAME=VALUE ...]      (overrides int constants of gdn_prefill, e.g. O_WARPS=8)"""
 import os
+import time
 import sys
 
 import torch
@@ -38,11 +39,12 @@ gp.run(*args, lowp=gp.LOWP, bv=gp.BV, aw=gp.A_WARPS, uw=gp.UW_WARPS, sw=gp.SCAN_
 print("regs/spills: " + "  ".join(f"{k} {r}/{s}" for k, (r, s) in info.items()))
 
 rows = {}
-for B in (1, 2, 4, 8):
+for B in (1, 2, 4, 8, 1):                      # B=1 again last: a check that clocks were stable
     args = inputs(B, 4096)
-    for _ in range(3):
+    t0 = time.time()
+    while time.time() - t0 < 2.0:              # T4 clocks ramp and throttle: warm up by time, not count
         gp.gdn_prefill(*args)
-    torch.cuda.synchronize()
+        torch.cuda.synchronize()
     n = 5
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         for _ in range(n):
@@ -51,7 +53,7 @@ for B in (1, 2, 4, 8):
     for ev in prof.key_averages():
         if ev.key.startswith("_chunk"):
             t = getattr(ev, "device_time_total", None) or getattr(ev, "cuda_time_total", 0)
-            rows.setdefault(ev.key, {})[B] = t / n / 1e3
+            rows.setdefault(ev.key, {})[B] = min(rows.get(ev.key, {}).get(B, 1e9), t / n / 1e3)
     del args
     torch.cuda.empty_cache()
 print(f"{'kernel (B x 4096)':22s}" + "".join(f"{'B=' + str(B):>10s}" for B in (1, 2, 4, 8)) + "   us per chunk-step (B=1)")
