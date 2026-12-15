@@ -18,7 +18,7 @@ import triton.language as tl
 
 
 @triton.jit
-def _gdn_decode_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, S_ptr, o_ptr, scale,
+def _gdn_decode_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, S_ptr, o_ptr, scale, sq, sa, sb,
                        H: tl.constexpr, D: tl.constexpr, BV: tl.constexpr):
     pid_v = tl.program_id(0)
     bh = tl.program_id(1)
@@ -27,17 +27,17 @@ def _gdn_decode_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, S_ptr, o_p
     kd = tl.arange(0, D)
     vd = pid_v * BV + tl.arange(0, BV)
 
-    row = qkv_ptr + bi.to(tl.int64) * (3 * H * D)
+    row = qkv_ptr + bi.to(tl.int64) * sq                # row strides sq, sa, sb: inputs may be strided views
     q = tl.load(row + h * D + kd).to(tl.float32)
     k = tl.load(row + H * D + h * D + kd).to(tl.float32)
     v = tl.load(row + 2 * H * D + h * D + vd).to(tl.float32)
     q = q * tl.rsqrt(tl.sum(q * q, axis=0) + 1e-6) * scale
     k = k * tl.rsqrt(tl.sum(k * k, axis=0) + 1e-6)
 
-    x = tl.load(a_ptr + bh).to(tl.float32) + tl.load(dt_bias_ptr + h)
+    x = tl.load(a_ptr + bi * sa + h).to(tl.float32) + tl.load(dt_bias_ptr + h)
     softplus = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))
     g = -tl.exp(tl.load(A_log_ptr + h)) * softplus
-    beta = 1.0 / (1.0 + tl.exp(-tl.load(b_ptr + bh).to(tl.float32)))
+    beta = 1.0 / (1.0 + tl.exp(-tl.load(b_ptr + bi * sb + h).to(tl.float32)))
 
     sp = S_ptr + bh.to(tl.int64) * D * D + kd[:, None] * D + vd[None, :]
     S = tl.load(sp).to(tl.float32) * tl.exp(g)
@@ -57,6 +57,8 @@ def gdn_decode(qkv, a, b, A_log, dt_bias, state, bv=None, warps=None):
     big = B * H >= 256                       # small batches: narrower slices, more programs to fill the GPU
     BV = bv or (64 if big else 16)
     grid = (D // BV, B * H)
-    _gdn_decode_kernel[grid](qkv, a, b, A_log, dt_bias, state, o, D ** -0.5, H=H, D=D, BV=BV,
+    assert qkv.stride(1) == 1 and a.stride(1) == 1 and b.stride(1) == 1
+    _gdn_decode_kernel[grid](qkv, a, b, A_log, dt_bias, state, o, D ** -0.5, qkv.stride(0), a.stride(0), b.stride(0),
+                             H=H, D=D, BV=BV,
                              num_warps=warps or (8 if big else 4))
     return o

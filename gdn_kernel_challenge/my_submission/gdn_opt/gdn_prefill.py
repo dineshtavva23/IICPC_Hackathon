@@ -74,7 +74,7 @@ def _mm(a, b, LOWP: tl.constexpr):
 
 @triton.jit
 def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn_ptr, vec_ptr,
-                    T, NT, scale, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
+                    T, NT, scale, sab, sat, sbb, sbt, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
     i = tl.program_id(0)
     bh = tl.program_id(1)
     bi = bh // H
@@ -106,11 +106,12 @@ def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn
         kk += tl.dot(ks, tl.trans(ks), input_precision="ieee")
         qk += tl.dot(qs, tl.trans(ks), input_precision="ieee")
 
-    ab = (bi * T + t) * H + h
-    x = tl.load(a_ptr + ab, mask=tm, other=0.0).to(tl.float32) + tl.load(dt_bias_ptr + h)
+    ia = bi.to(tl.int64) * sab + t * sat + h          # a and b may be strided views: (batch, token) strides
+    ib_ = bi.to(tl.int64) * sbb + t * sbt + h
+    x = tl.load(a_ptr + ia, mask=tm, other=0.0).to(tl.float32) + tl.load(dt_bias_ptr + h)
     softplus = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(x)))
     g = tl.where(tm, -tl.exp(tl.load(A_log_ptr + h)) * softplus, 0.0)
-    beta = tl.where(tm, 1.0 / (1.0 + tl.exp(-tl.load(b_ptr + ab, mask=tm, other=0.0).to(tl.float32))), 0.0)
+    beta = tl.where(tm, 1.0 / (1.0 + tl.exp(-tl.load(b_ptr + ib_, mask=tm, other=0.0).to(tl.float32))), 0.0)
     gc = tl.cumsum(g, axis=0)
 
     lower = r[:, None] >= r[None, :]
@@ -298,11 +299,13 @@ def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=No
     D = C // (3 * H)
     NT = triton.cdiv(T, BT)
     dev = qkv.device
+    assert qkv.is_contiguous() and a.stride(2) == 1 and b.stride(2) == 1
     sd = torch.float16 if lowp else torch.float32
     inv = torch.empty(B * H, NT, BT, BT, dtype=torch.float32, device=dev)
     attn = torch.empty(B * H, NT, BT, BT, dtype=sd, device=dev)
     vec = torch.empty(B * H, NT, 4, BT, dtype=torch.float32, device=dev)
     k1 = _chunk_a_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, inv, attn, vec, T, NT, D ** -0.5,
+                                      a.stride(0), a.stride(1), b.stride(0), b.stride(1),
                                       H=H, D=D, BT=BT, BK=BK, num_warps=aw, num_stages=1)
     u = torch.empty(B * H, NT * BT, D, dtype=sd, device=dev)
     w = torch.empty_like(u)

@@ -129,9 +129,15 @@ class Backbone:
         return self._lin(silu_mul(self._lin(y, L["gate_up"], dec)), L["down"], dec)
 
     def _split_gdn(self, p):
+        """Views (no copies) of the fused projection output: our kernels take the row stride."""
         C, Z, H = self.C, self.Z, self.d.lin_heads
-        return (p[..., :C].contiguous(), p[..., C:C + Z].contiguous(), p[..., C + Z:C + Z + H].contiguous(),
-                p[..., C + Z + H:].contiguous())
+        return p[..., :C], p[..., C:C + Z], p[..., C + Z:C + Z + H], p[..., C + Z + H:]
+
+    def _gnorm(self, o, z, L):
+        """gated_rmsnorm over rows of 128 (token, head); z is the strided view from _split_gdn."""
+        d = self.d
+        return gated_rmsnorm(o.reshape(-1, d.lin_dv), z, L["norm_w"], d.eps, z_heads=d.lin_heads,
+                             z_stride=z.stride(-2))
 
     def _attn_proj(self, L, x, shape, dec=False):
         d = self.d
@@ -174,7 +180,7 @@ class Backbone:
                 o, ssm = gdn_prefill(qkv, a, b, L["A_log"], L["dt_bias"])
                 self.conv[i][rows] = conv_state
                 self.ssm[i][rows] = ssm
-                y = gated_rmsnorm(o.reshape(-1, d.lin_dv), z.reshape(-1, d.lin_dv), L["norm_w"], d.eps)
+                y = self._gnorm(o, z, L)
                 x = F.linear(y.reshape(B, T, -1), L["out"])
             else:
                 q, k, v, gate = self._attn_proj(L, x, (B, T))
@@ -208,7 +214,7 @@ class Backbone:
                 qkv, z, b, a = self._split_gdn(self._lin(x, L["w_in"], True))
                 qkv = conv1d_decode(qkv, self.conv[i], L["conv_w"])
                 o = gdn_decode(qkv, a, b, L["A_log"], L["dt_bias"], self.ssm[i])
-                y = gated_rmsnorm(o.reshape(-1, d.lin_dv), z.reshape(-1, d.lin_dv), L["norm_w"], d.eps)
+                y = self._gnorm(o, z, L)
                 x = self._lin(y.reshape(B, -1), L["out"], True)
             else:
                 q, k, v, gate = self._attn_proj(L, x, (B,), True)
