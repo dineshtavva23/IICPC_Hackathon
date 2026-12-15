@@ -57,9 +57,7 @@ BK = 32         # column slice width for the Gram matrices in kernel 1
 BV = 32         # value-dimension slice per state-pass program
 A_WARPS = 1      # kernel 1's substitution loop reduces across the program: one warp avoids cross-warp exchanges
 UW_WARPS = 4
-UW_BD = 64       # head-dimension slice of the uw kernel
-H_PREFETCH = 1   # state pass loads the next chunk's tiles one step ahead
-H_MAXNREG = 0    # experiment: register cap for the state pass (0 = compiler's choice)
+A_ONEPASS = 1    # experiment: 1 = kernel 1 reads q and k once (raw Gram matrices, rescaled by the norms afterwards)
 SCAN_WARPS = 8   # h kernel
 BVO = 64         # value-dimension slice per output program
 O_BK = 32        # key-dimension step of the output kernel's accumulation loop
@@ -76,7 +74,8 @@ def _mm(a, b, LOWP: tl.constexpr):
 
 @triton.jit
 def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn_ptr, vec_ptr,
-                    T, NT, scale, sab, sat, sbb, sbt, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr):
+                    T, NT, scale, sab, sat, sbb, sbt, H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr,
+                    ONEPASS: tl.constexpr):
     i = tl.program_id(0)
     bh = tl.program_id(1)
     bi = bh // H
@@ -93,20 +92,33 @@ def _chunk_a_kernel(qkv_ptr, a_ptr, b_ptr, A_log_ptr, dt_bias_ptr, inv_ptr, attn
     tile = (t * C)[:, None] + dk[None, :]
     sq_q = tl.zeros([BT], dtype=tl.float32)
     sq_k = tl.zeros([BT], dtype=tl.float32)
-    for c in range(0, D, BK):                          # pass 1: squared norms
-        qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32)
-        ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32)
-        sq_q += tl.sum(qs * qs, axis=1)
-        sq_k += tl.sum(ks * ks, axis=1)
-    rq = tl.rsqrt(sq_q + 1e-6) * scale
-    rk = tl.rsqrt(sq_k + 1e-6)
     kk = tl.zeros([BT, BT], dtype=tl.float32)
     qk = tl.zeros([BT, BT], dtype=tl.float32)
-    for c in range(0, D, BK):                          # pass 2: Gram matrices of the normalized q, k
-        ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32) * rk[:, None]
-        qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32) * rq[:, None]
-        kk += tl.dot(ks, tl.trans(ks), input_precision="ieee")
-        qk += tl.dot(qs, tl.trans(ks), input_precision="ieee")
+    if ONEPASS:
+        for c in range(0, D, BK):                      # one pass: squared norms and Gram matrices of the raw q, k
+            qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32)
+            ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32)
+            sq_q += tl.sum(qs * qs, axis=1)
+            sq_k += tl.sum(ks * ks, axis=1)
+            kk += tl.dot(ks, tl.trans(ks), input_precision="ieee")
+            qk += tl.dot(qs, tl.trans(ks), input_precision="ieee")
+        rq = tl.rsqrt(sq_q + 1e-6) * scale
+        rk = tl.rsqrt(sq_k + 1e-6)
+        kk = kk * rk[:, None] * rk[None, :]            # Gram of the normalized vectors
+        qk = qk * rq[:, None] * rk[None, :]
+    else:
+        for c in range(0, D, BK):                      # pass 1: squared norms
+            qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32)
+            ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32)
+            sq_q += tl.sum(qs * qs, axis=1)
+            sq_k += tl.sum(ks * ks, axis=1)
+        rq = tl.rsqrt(sq_q + 1e-6) * scale
+        rk = tl.rsqrt(sq_k + 1e-6)
+        for c in range(0, D, BK):                      # pass 2: Gram matrices of the normalized q, k
+            ks = tl.load(kb + c + tile, mask=m2, other=0.0).to(tl.float32) * rk[:, None]
+            qs = tl.load(qb + c + tile, mask=m2, other=0.0).to(tl.float32) * rq[:, None]
+            kk += tl.dot(ks, tl.trans(ks), input_precision="ieee")
+            qk += tl.dot(qs, tl.trans(ks), input_precision="ieee")
 
     ia = bi.to(tl.int64) * sab + t * sat + h          # a and b may be strided views: (batch, token) strides
     ib_ = bi.to(tl.int64) * sbb + t * sbt + h
@@ -205,7 +217,7 @@ def _chunk_uw_kernel(qkv_ptr, inv_ptr, vec_ptr, u_ptr, w_ptr, qd_ptr, kd_ptr, cd
 
 @triton.jit
 def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, NT,
-                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr, PF: tl.constexpr):
+                    H: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr):
     """Sequential over chunks: stores each chunk's starting state h_i and vn_i = u_i - w_i h_i, then advances
     S = e^(gc_last) S + kd^T vn. Both updates are single accumulating fp16 tensor-core matmuls (tl.dot with acc=):
     kernel 2 stores w negated, so vn = u + (-w) S needs no separate subtraction. Only what the recurrence needs is
@@ -237,22 +249,14 @@ def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, NT,
     for i in range(NT):
         cb = (hb + i) * BT * D
         hc = (hb + i) * D * D
-        if PF:
-            nx = hb + tl.minimum(i + 1, NT - 1)
-            nb = nx * BT * D
-            w0n = tl.load(w_ptr + nb + tk)
-            w1n = tl.load(w_ptr + nb + DH + tk)
-            kd0n = tl.load(kd_ptr + nb + tk)
-            kd1n = tl.load(kd_ptr + nb + DH + tk)
-            un = tl.load(u_ptr + nb + tv)
-            cdn = tl.load(cd_ptr + nx)
-        else:
-            w0 = tl.load(w_ptr + cb + tk)
-            w1 = tl.load(w_ptr + cb + DH + tk)
-            kd0 = tl.load(kd_ptr + cb + tk)
-            kd1 = tl.load(kd_ptr + cb + DH + tk)
-            u = tl.load(u_ptr + cb + tv)
-            cd = tl.load(cd_ptr + hb + i)
+        nx = hb + tl.minimum(i + 1, NT - 1)
+        nb = nx * BT * D
+        w0n = tl.load(w_ptr + nb + tk)
+        w1n = tl.load(w_ptr + nb + DH + tk)
+        kd0n = tl.load(kd_ptr + nb + tk)
+        kd1n = tl.load(kd_ptr + nb + DH + tk)
+        un = tl.load(u_ptr + nb + tv)
+        cdn = tl.load(cd_ptr + nx)
         S0h = S0.to(HT)
         S1h = S1.to(HT)
         tl.store(h_ptr + hc + th, S0h)
@@ -261,13 +265,12 @@ def _chunk_h_kernel(u_ptr, w_ptr, kd_ptr, cd_ptr, h_ptr, vn_ptr, S_ptr, NT,
         tl.store(vn_ptr + cb + tv, vh)
         S0 = tl.dot(tl.trans(kd0), vh, acc=S0 * cd)
         S1 = tl.dot(tl.trans(kd1), vh, acc=S1 * cd)
-        if PF:
-            w0 = w0n
-            w1 = w1n
-            kd0 = kd0n
-            kd1 = kd1n
-            u = un
-            cd = cdn
+        w0 = w0n
+        w1 = w1n
+        kd0 = kd0n
+        kd1 = kd1n
+        u = un
+        cd = cdn
     sb = S_ptr + bh.to(tl.int64) * D * D
     tl.store(sb + th, S0)
     tl.store(sb + DH * D + th, S1)
@@ -316,13 +319,13 @@ def _prep(qkv, a, b, A_log, dt_bias, lowp=LOWP, aw=A_WARPS, uw=UW_WARPS, info=No
     vec = torch.empty(B * H, NT, 4, BT, dtype=torch.float32, device=dev)
     k1 = _chunk_a_kernel[(NT, B * H)](qkv, a, b, A_log, dt_bias, inv, attn, vec, T, NT, D ** -0.5,
                                       a.stride(0), a.stride(1), b.stride(0), b.stride(1),
-                                      H=H, D=D, BT=BT, BK=BK, num_warps=aw, num_stages=1)
+                                      H=H, D=D, BT=BT, BK=BK, ONEPASS=A_ONEPASS, num_warps=aw, num_stages=1)
     u = torch.empty(B * H, NT * BT, D, dtype=sd, device=dev)
     w = torch.empty_like(u)
     qd = torch.empty_like(u)
     kd = torch.empty_like(u)
     cd = torch.empty(B * H, NT, dtype=torch.float32, device=dev)
-    BD = UW_BD
+    BD = D // 2
     k2 = _chunk_uw_kernel[(NT, B * H, D // BD)](qkv, inv, vec, u, w, qd, kd, cd, T, NT,
                                                 H=H, D=D, BT=BT, BD=BD, LOWP=lowp, num_warps=uw, num_stages=1)
     if info is not None:
@@ -339,9 +342,8 @@ def _scan(qkv, H, parts, lowp=LOWP, bv=BV, sw=SCAN_WARPS, info=None, bvo=BVO, ow
     hst = torch.empty(B * H, NT, D, D, dtype=u.dtype, device=qkv.device)      # state at the start of each chunk
     vn = torch.empty_like(u)
     state = torch.empty(B, H, D, D, dtype=torch.float32, device=qkv.device)
-    extra = {"maxnreg": H_MAXNREG} if H_MAXNREG else {}
     k1 = _chunk_h_kernel[(D // bv, B * H)](u, w, kd, cd, hst, vn, state, NT,
-                                           H=H, D=D, BT=BT, BV=bv, PF=H_PREFETCH, num_warps=sw, num_stages=1, **extra)
+                                           H=H, D=D, BT=BT, BV=bv, num_warps=sw, num_stages=1)
     o = torch.empty(B, T, H, D, dtype=qkv.dtype, device=qkv.device)
     k2 = _chunk_o_kernel[(NT, B * H, D // bvo)](qd, attn, hst, vn, o, T, NT, H=H, D=D, BT=BT, BV=bvo, BK=O_BK,
                                                 num_warps=ow, num_stages=1)
