@@ -3,8 +3,8 @@
 Same model as gdnbench/model.py, restructured for speed:
   * Fused projections: per Gated DeltaNet layer one matmul for in_proj_qkv | z | b | a, per attention layer one for
     q | k | v, per MLP one for gate | up. Weights are concatenated once in __init__ (not timed).
-  * Compute dtype: fp16 on GPUs without bf16 tensor cores (compute capability < 8.0, e.g. T4), bf16 otherwise. The
-    residual stream is kept in fp32; norms are computed in fp32. Residual add + RMSNorm and silu(gate) * up are fused
+  * Compute dtype fp16 (COMPUTE_DTYPE), for its precision; the residual stream is kept in fp32 and norms are
+    computed in fp32. Residual add + RMSNorm and silu(gate) * up are fused
     Triton kernels (gdn_opt/fused.py).
   * Our part-1 kernels for the five slots (gdn_opt/*).
   * Decode: one step is written with static shapes only (position, attention mask and cache writes all live on the
@@ -31,8 +31,9 @@ PREFILL_TOKENS = 16384
 STATE_DTYPE = torch.float16   # GDN recurrent state in the decode cache (math stays fp32; halves state traffic)
 W8_DECODE = True             # decode step: grouped int8 weight-only projections and MLPs (qlinear.py)
 W8_MAX_BATCH = 1             # ... for decode batches up to this size (B > 1 uses the tensor-core kernel)
-COMPUTE_DTYPE = None         # None: fp16 below compute capability 8.0 (no bf16 tensor cores), bf16 otherwise.
-                             # Tools set torch.bfloat16 to test the bf16 path (the L4 scoring GPU's) on a T4.
+COMPUTE_DTYPE = torch.float16   # on every GPU: fp16's 10 mantissa bits (bf16 has 7) keep the logits closer to the
+                                # base model (dev set top-1 0.9994 in fp16 vs 0.9901 in bf16); the residual stream and
+                                # norms stay fp32, so fp16's smaller range is not a problem for this model.
 HEAD_GEMV = "int8"           # batch-1 decode output head through our GEMV: "int8" (per-row scales), "fp16" (transposed copy) or None
 
 
@@ -52,8 +53,7 @@ class Backbone:
         d = self.d = dims
         W = weights
         dev = W["embed_tokens.weight"].device
-        self.dt = dt = COMPUTE_DTYPE or (torch.float16 if torch.cuda.get_device_capability(dev) < (8, 0)
-                                         else torch.bfloat16)
+        self.dt = dt = COMPUTE_DTYPE
         cvt = lambda t: t.to(dt).contiguous()                                   # noqa: E731
         one_plus = lambda t: (1.0 + t.float()).contiguous()                      # noqa: E731
         self.embed = cvt(W["embed_tokens.weight"])

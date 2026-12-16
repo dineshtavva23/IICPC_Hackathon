@@ -15,8 +15,8 @@ prompts of 1&ndash;4096 tokens and up to 256 decode steps.</p>
   <ul>
   <li>Each Gated DeltaNet layer's four input projections (qkv, z, b, a) are concatenated into one matrix; so are
   attention's q, k and v, and the MLP's gate and up.</li>
-  <li>Weights are stored in fp16 on GPUs without bf16 tensor cores (compute capability &lt; 8.0, such as the T4) and
-  in bf16 otherwise. The norms' <code>1 + w</code> factors are precomputed in fp32.</li>
+  <li>Weights and activations are fp16 rather than bf16: its 3 extra mantissa bits keep the logits closer to the
+  base model (top-1 agreement 0.9994 vs 0.9901 in bf16). The norms' <code>1 + w</code> factors are fp32.</li>
   <li>For batch-1 decode, int8 copies are made (below).</li>
   </ul></li>
 <li><b>Layer step:</b>
@@ -47,7 +47,7 @@ prompts of 1&ndash;4096 tokens and up to 256 decode steps.</p>
 <li><b>Batch-1 decode in int8:</b> a single-sequence step is bound by reading all weights once. The layer matrices use
 symmetric int8 with one fp32 scale per 64 inputs per output, read by our Triton GEMV, which splits along K so narrow
 matrices still fill the GPU, with fp32 accumulation. The output head uses int8 with one scale per vocabulary row.
-This halves the bytes read per step. Prefill and batched decode stay fp16/bf16.</li>
+This halves the bytes read per step. Prefill and batched decode stay fp16.</li>
 </ul>
 
 <h2>Measured results</h2>
@@ -76,7 +76,7 @@ weight bandwidth plus the latency of several hundred small kernels in the graph.
 <div class="credit"><b>Own work and libraries.</b> Our own code: the backbone's structure (fusions, cache layout, static
 decode step, batch slicing), all Triton kernels (the five part-1 kernels, residual add + RMSNorm,
 <code>silu&middot;mul</code>, and the int8 quantization and GEMVs), and the weight preparation. From
-<b>PyTorch</b>: dense fp16/bf16 matmuls (<code>F.linear</code> &rarr; cuBLAS), attention
+<b>PyTorch</b>: dense fp16 matmuls (<code>F.linear</code> &rarr; cuBLAS), attention
 (<code>scaled_dot_product_attention</code>), the embedding lookup, RoPE and the q/k norms as tensor ops, and CUDA-graph
 capture. <b>Triton</b> (OpenAI) compiles our kernels. The model definition and weights are the handout's
 (Qwen3.5-0.8B, Apache 2.0).</div>
