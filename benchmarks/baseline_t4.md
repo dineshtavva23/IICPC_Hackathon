@@ -306,3 +306,10 @@ Quick evaluation at 0d839d1: all kernels correct; gdn_prefill 4.83x (was 4.59x);
 geomean 7.27x on a run where the baseline itself was ~7% slower than in earlier runs.
 gdn_decode / conv1d_decode tile sweep (tools/bench_decode.py): current settings remain the fastest at B = 32 and 256
 (225-228 GB/s); B = 1 is launch bound.
+
+## Scoring scenarios on the T4: memory (2026-12-16)
+
+`tools/mem_scenario.py 8 4096` (both backbones loaded, as in evaluate.py; 3.55 GiB resident):
+our prefill peaks at +2.07 GiB and keeps 0.46 GiB of caches; the baseline OOMs asking for a single 4 GiB block
+(SDPA on sm_75). So `prefill_b8_t4096` cannot be timed on a 15 GB T4 (use `eval_scoring.py --skip=prefill_b8_t4096`);
+the 24 GB L4 fits it. Backbone dtype: fp16 top-1 0.9994 vs bf16 0.9901 (17 mismatches / 1712) -> fp16 everywhere.

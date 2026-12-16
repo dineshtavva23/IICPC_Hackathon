@@ -6,7 +6,10 @@ replaced in place before evaluate.py runs. Run from gdn_kernel_challenge/:
     e.g.  python tools/eval_scoring.py my_submission --quick
           python tools/eval_scoring.py --bf16 my_submission --e2e-only --quick     # bf16 backbone path on a T4
 
---bf16    forces our backbone's compute dtype to bf16 (what it picks on the L4), to test that path on a T4.
+--bf16    forces our backbone's compute dtype to bf16 (the default is fp16 on every GPU), to compare the two.
+--skip=A,B  leaves out the named end-to-end scenarios. On a 15 GB T4 the baseline itself runs out of memory in
+          prefill_b8_t4096 (its attention asks for one 4 GiB block; ours peaks at +2.1 GiB), so use
+          --skip=prefill_b8_t4096 there; the 24 GB L4 runs every scenario.
 --points  prints each benchmark's points weight next to the report (scoring is points x best_time / your_time).
 """
 import os
@@ -20,7 +23,8 @@ sys.path.insert(0, ROOT)
 args = sys.argv[1:]
 bf16 = "--bf16" in args
 show_points = "--points" in args
-args = [a for a in args if a not in ("--bf16", "--points")]
+skip = {n for a in args if a.startswith("--skip=") for n in a[len("--skip="):].split(",")}
+args = [a for a in args if a not in ("--bf16", "--points") and not a.startswith("--skip=")]
 
 from gdnbench import settings  # noqa: E402
 
@@ -41,7 +45,7 @@ SCORING_SCENARIOS = [
 ]
 for k, v in SCORING_SHAPES.items():
     settings.BENCH_SHAPES[k][:] = [s for s, _ in v]
-settings.E2E_SCENARIOS[:] = [d for d, _ in SCORING_SCENARIOS]
+settings.E2E_SCENARIOS[:] = [d for d, _ in SCORING_SCENARIOS if d["name"] not in skip]
 
 if bf16:
     import torch
