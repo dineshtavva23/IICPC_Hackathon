@@ -30,6 +30,8 @@ from .rmsnorm import gated_rmsnorm
 PREFILL_TOKENS = 16384
 STATE_DTYPE = torch.float16   # GDN recurrent state in the decode cache (math stays fp32; halves state traffic)
 W8_DECODE = True             # batch-1 decode step: grouped int8 weight-only projections and MLPs (qlinear.py)
+COMPUTE_DTYPE = None         # None: fp16 below compute capability 8.0 (no bf16 tensor cores), bf16 otherwise.
+                             # Tools set torch.bfloat16 to test the bf16 path (the L4 scoring GPU's) on a T4.
 HEAD_GEMV = "int8"           # batch-1 decode output head through our GEMV: "int8" (per-row scales), "fp16" (transposed copy) or None
 
 
@@ -49,7 +51,8 @@ class Backbone:
         d = self.d = dims
         W = weights
         dev = W["embed_tokens.weight"].device
-        self.dt = dt = torch.float16 if torch.cuda.get_device_capability(dev) < (8, 0) else torch.bfloat16
+        self.dt = dt = COMPUTE_DTYPE or (torch.float16 if torch.cuda.get_device_capability(dev) < (8, 0)
+                                         else torch.bfloat16)
         cvt = lambda t: t.to(dt).contiguous()                                   # noqa: E731
         one_plus = lambda t: (1.0 + t.float()).contiguous()                      # noqa: E731
         self.embed = cvt(W["embed_tokens.weight"])
