@@ -24,12 +24,13 @@ from .conv import conv1d_decode, conv1d_prefill
 from .fused import add_rmsnorm, silu_mul
 from .gdn_decode import gdn_decode
 from .gdn_prefill import gdn_prefill
-from .qlinear import linear_w8, linear_w8g, quantize, quantize_g
+from .qlinear import linear_w8, linear_w8g, linear_w8g_mm, quantize, quantize_g
 from .rmsnorm import gated_rmsnorm
 
 PREFILL_TOKENS = 16384
 STATE_DTYPE = torch.float16   # GDN recurrent state in the decode cache (math stays fp32; halves state traffic)
-W8_DECODE = True             # batch-1 decode step: grouped int8 weight-only projections and MLPs (qlinear.py)
+W8_DECODE = True             # decode step: grouped int8 weight-only projections and MLPs (qlinear.py)
+W8_MAX_BATCH = 1             # ... for decode batches up to this size (B > 1 uses the tensor-core kernel)
 COMPUTE_DTYPE = None         # None: fp16 below compute capability 8.0 (no bf16 tensor cores), bf16 otherwise.
                              # Tools set torch.bfloat16 to test the bf16 path (the L4 scoring GPU's) on a T4.
 HEAD_GEMV = "int8"           # batch-1 decode output head through our GEMV: "int8" (per-row scales), "fp16" (transposed copy) or None
@@ -124,7 +125,9 @@ class Backbone:
     def _lin(self, x, w, w8):
         """x @ w^T; with w8 (batch-1 decode) through the grouped int8 copy of w if there is one."""
         q = self.w8.get(id(w)) if w8 else None
-        return F.linear(x, w) if q is None else linear_w8g(x, *q)
+        if q is None:
+            return F.linear(x, w)
+        return linear_w8g(x, *q) if x.numel() == x.shape[-1] else linear_w8g_mm(x, *q)
 
     def _mlp(self, L, h, x, w8=False):
         """h += x; returns the MLP output for the new h (to be added by the next add_rmsnorm)."""
@@ -210,7 +213,7 @@ class Backbone:
         self.mask.index_fill_(0, pos, True)
         h = F.embedding(self.ids, self.embed).float()                            # [B, hidden] fp32
         rep = d.n_heads // d.n_kv_heads
-        w8 = B == 1
+        w8 = B <= W8_MAX_BATCH
         x = None
         for i, L in enumerate(self.layers):
             x = add_rmsnorm(h, x, L["in_norm"], d.eps, dt)

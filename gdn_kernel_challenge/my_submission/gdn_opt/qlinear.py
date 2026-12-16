@@ -115,6 +115,46 @@ def linear_w8g(x, q, s):
     return y.reshape(*x.shape[:-1], N)
 
 
+@triton.jit
+def _w8g_mm_kernel(x_ptr, w_ptr, s_ptr, y_ptr, M, N, NG, G: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
+    """y[m, n] = sum over groups g of (x[m, g-block] @ q[g-block, n]) * s[g, n] on the tensor cores: the int8 tile is
+    converted to x's dtype (exact: |q| <= 127), each group's partial product is scaled once, fp32 accumulation."""
+    pn = tl.program_id(0)
+    pm = tl.program_id(1)
+    m = pm * BM + tl.arange(0, BM)
+    n = pn * BN + tl.arange(0, BN)
+    k = tl.arange(0, G)
+    mm_ = m < M
+    nm = n < N
+    K = NG * G
+    acc = tl.zeros([BM, BN], dtype=tl.float32)
+    for g in range(0, NG):
+        x = tl.load(x_ptr + m[:, None].to(tl.int64) * K + (g * G + k)[None, :], mask=mm_[:, None], other=0.0)
+        w = tl.load(w_ptr + (g * G + k)[:, None].to(tl.int64) * N + n[None, :], mask=nm[None, :], other=0)
+        sc = tl.load(s_ptr + g.to(tl.int64) * N + n, mask=nm, other=0.0)
+        acc += tl.dot(x, w.to(x.dtype), out_dtype=tl.float32) * sc[None, :]
+    tl.store(y_ptr + m[:, None].to(tl.int64) * N + n[None, :], acc.to(y_ptr.dtype.element_ty),
+             mask=mm_[:, None] & nm[None, :])
+
+
+MMG_BN = 64
+MMG_WARPS = 4
+MMG_STAGES = 2
+
+
+def linear_w8g_mm(x, q, s):
+    """Several rows x [..., K] (fp16/bf16) @ grouped int8 weight -> [..., N] in x's dtype (batched decode)."""
+    K, N = q.shape
+    NG = s.shape[0]
+    x2 = x.reshape(-1, K).contiguous()
+    M = x2.shape[0]
+    BM = 16 if M <= 16 else (32 if M <= 32 else 64)
+    y = torch.empty(M, N, device=x.device, dtype=x.dtype)
+    _w8g_mm_kernel[(triton.cdiv(N, MMG_BN), triton.cdiv(M, BM))](x2, q, s, y, M, N, NG, G=K // NG, BM=BM, BN=MMG_BN,
+                                                                 num_warps=MMG_WARPS, num_stages=MMG_STAGES)
+    return y.reshape(*x.shape[:-1], N)
+
+
 def quantize(w):
     """[N, K] float weight -> (int8 [K, N] transposed, fp32 scale [N])."""
     wf = w.float()
