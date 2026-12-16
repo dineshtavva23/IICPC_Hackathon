@@ -127,14 +127,19 @@ def _w8g_mm_kernel(x_ptr, w_ptr, s_ptr, y_ptr, M, N, NG, G: tl.constexpr, BM: tl
     mm_ = m < M
     nm = n < N
     K = NG * G
+    xp = x_ptr + (m[:, None] * K + k[None, :])           # int32 tile offsets, built once; scalar steps per group
+    wp = w_ptr + (k[:, None] * N + n[None, :])
+    sp = s_ptr + n
     acc = tl.zeros([BM, BN], dtype=tl.float32)
     for g in range(0, NG):
-        x = tl.load(x_ptr + m[:, None].to(tl.int64) * K + (g * G + k)[None, :], mask=mm_[:, None], other=0.0)
-        w = tl.load(w_ptr + (g * G + k)[:, None].to(tl.int64) * N + n[None, :], mask=nm[None, :], other=0)
-        sc = tl.load(s_ptr + g.to(tl.int64) * N + n, mask=nm, other=0.0)
+        x = tl.load(xp, mask=mm_[:, None], other=0.0)
+        w = tl.load(wp, mask=nm[None, :], other=0)
+        sc = tl.load(sp, mask=nm, other=0.0)
         acc += tl.dot(x, w.to(x.dtype), out_dtype=tl.float32) * sc[None, :]
-    tl.store(y_ptr + m[:, None].to(tl.int64) * N + n[None, :], acc.to(y_ptr.dtype.element_ty),
-             mask=mm_[:, None] & nm[None, :])
+        xp += G
+        wp += G * N
+        sp += N
+    tl.store(y_ptr + (m[:, None] * N + n[None, :]), acc.to(y_ptr.dtype.element_ty), mask=mm_[:, None] & nm[None, :])
 
 
 MMG_BN = 64
