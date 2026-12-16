@@ -313,3 +313,13 @@ gdn_decode / conv1d_decode tile sweep (tools/bench_decode.py): current settings 
 our prefill peaks at +2.07 GiB and keeps 0.46 GiB of caches; the baseline OOMs asking for a single 4 GiB block
 (SDPA on sm_75). So `prefill_b8_t4096` cannot be timed on a 15 GB T4 (use `eval_scoring.py --skip=prefill_b8_t4096`);
 the 24 GB L4 fits it. Backbone dtype: fp16 top-1 0.9994 vs bf16 0.9901 (17 mismatches / 1712) -> fp16 everywhere.
+
+Baseline alone (`mem_scenario.py ... --base-only`, 1.42 GiB resident): peak +11.70 GiB at B=64 ctx 1024 (+32 decode
+steps), +11.41 GiB at B=8 T=4096. Ours at B=64 ctx 1024 + 32 steps: peak +3.05 GiB, keeps 1.44 GiB (caches, graph).
+So on the T4 both decode_b64_ctx1024 and prefill_b8_t4096 OOM inside the baseline. On the L4 (24 GB):
+3.55 resident + 1.44 ours kept + 11.7 baseline peak ~ 16.7 GiB, about 5 GiB of headroom.
+
+Scoring run on the T4 (`eval_scoring.py my_submission --quick --skip=prefill_b8_t4096`, fp16 backbone, 3de7f25):
+all kernels correct; conv1d_prefill 25.89x, conv1d_decode 7.82x, gdn_prefill 4.41x, gdn_decode 4.83x,
+gated_rmsnorm 7.48x; prefill_b1_t4096 7.04x (361 ms), prefill_b8_t512 7.17x (318 ms), decode_b1_ctx4096 5.69x
+(7.78 ms/step); decode_b64_ctx1024: baseline OOM.
