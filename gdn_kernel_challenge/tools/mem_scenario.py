@@ -1,6 +1,6 @@
 """Peak GPU memory of one prefill, baseline and our Backbone measured separately, with both loaded as evaluate.py
 loads them (two private weight copies on one GPU). Run from gdn_kernel_challenge/:
-    python tools/mem_scenario.py [B T] [--sub-only] [--decode=STEPS]   (decode: prefill(prompt, T+STEPS), then the steps)
+    python tools/mem_scenario.py [B T] [--sub-only | --base-only] [--decode=STEPS]   (decode: prefill(prompt, T+STEPS), then the steps)
 """
 import os
 import sys
@@ -22,13 +22,15 @@ GiB = 2 ** 30
 weights = load_weights()
 dims = load_dims()
 base = SlotBackbone(weights, dims, baseline_slots())
-sub = load_submission(os.path.join(HERE, "..", "my_submission"))
-mine = sub.backbone({k: v.clone() for k, v in weights.items()}, dims)
+base_only = "--base-only" in sys.argv          # baseline alone: its own peak, without our weights on the GPU
+if not base_only:
+    sub = load_submission(os.path.join(HERE, "..", "my_submission"))
+    mine = sub.backbone({k: v.clone() for k, v in weights.items()}, dims)
 torch.cuda.synchronize()
-print(f"resident after loading both: {torch.cuda.memory_allocated() / GiB:.2f} GiB  (B={B}, T={T}, decode steps {steps})")
+print(f"resident after loading: {torch.cuda.memory_allocated() / GiB:.2f} GiB  (B={B}, T={T}, decode steps {steps})")
 
 prompt = torch.randint(1000, 150000, (B, T), device="cuda")
-names = ["submission"] if "--sub-only" in sys.argv else ["submission", "baseline"]
+names = ["submission"] if "--sub-only" in sys.argv else ["baseline"] if base_only else ["submission", "baseline"]
 for name in names:
     bb = mine if name == "submission" else base
     torch.cuda.empty_cache()
